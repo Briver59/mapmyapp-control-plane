@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <rect x="10" y="10" width="108" height="108" rx="24" fill="#0F1F2E"/>
+  <g stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round">
+    <line x1="64" y1="64" x2="64" y2="27"/>
+    <line x1="64" y1="64" x2="90.2" y2="37.8"/>
+    <line x1="64" y1="64" x2="101" y2="64"/>
+    <line x1="64" y1="64" x2="90.2" y2="90.2"/>
+    <line x1="64" y1="64" x2="64" y2="101"/>
+    <line x1="64" y1="64" x2="37.8" y2="90.2"/>
+    <line x1="64" y1="64" x2="27" y2="64"/>
+    <line x1="64" y1="64" x2="37.8" y2="37.8"/>
+  </g>
+  <circle cx="64" cy="27" r="7.2" fill="#84D10B"/>
+  <circle cx="90.2" cy="37.8" r="6.4" fill="#FFFFFF"/>
+  <circle cx="101" cy="64" r="6.4" fill="#FFFFFF"/>
+  <circle cx="90.2" cy="90.2" r="6.4" fill="#FFFFFF"/>
+  <circle cx="64" cy="101" r="6.4" fill="#FFFFFF"/>
+  <circle cx="37.8" cy="90.2" r="6.4" fill="#FFFFFF"/>
+  <circle cx="27" cy="64" r="6.4" fill="#FFFFFF"/>
+  <circle cx="37.8" cy="37.8" r="6.4" fill="#FFFFFF"/>
+  <circle cx="64" cy="64" r="16.4" fill="#0B84FF" stroke="#FFFFFF" stroke-width="3.4"/>
+</svg>

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mapmyapp-control-plane",
+  "displayName": "MapMyApp Control Plane",
+  "version": "1.0.0",
+  "description": "Turn verified MapMyApp.ai Blueprints into tested, launch-ready apps inside Google Antigravity — with slice-by-slice Audit my Build! verification, 1-of-N app management, Launch Doctor diagnostics, safe GitHub save-games, and 1-click Google Cloud Run setup.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "MapMyApp.ai (Digital Twin Media LLC)",
+    "email": "support@mapmyapp.ai",
+    "url": "https://mapmyapp.ai"
+  },
+  "homepage": "https://mapmyapp.ai",
+  "repository": "https://github.com/Briver59/mapmyapp-control-plane",
+  "license": "MIT",
+  "keywords": [
+    "mapmyapp",
+    "blueprint",
+    "audit-my-build",
+    "non-coder",
+    "cloud-run",
+    "app-builder"
+  ],
+  "suggestedPrompts": [
+    "Open MapMyApp Control Plane in the side pane",
+    "Check my active MapMyApp slice progress and next step",
+    "Run Launch Doctor to check preview health and Cloud Run readiness"
+  ]
+}
