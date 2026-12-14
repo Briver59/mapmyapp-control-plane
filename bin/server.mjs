@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { InMemoryTokenVault, openDatabase } from '../dist/core.mjs';
 import { MapMyAppCloudClient } from './cloud-client.mjs';
+import { createOsSessionVault } from './session-vault.mjs';
 import {
   AutopilotBridgeController,
   createDedicatedAntigravityConversation,
@@ -40,12 +41,61 @@ const STATE_JSON_PATH = path.join(DATA_DIR, 'studio-state.json');
 
 const db = openDatabase({ dbPath: DB_PATH });
 const tokenVault = new InMemoryTokenVault();
-const cloudClient = new MapMyAppCloudClient(MAPMYAPP_URL);
+const sessionVault = createOsSessionVault({ dataDir: DATA_DIR, baseUrl: MAPMYAPP_URL });
+const cloudClient = new MapMyAppCloudClient(MAPMYAPP_URL, {
+  onSessionUpdated: (session) => {
+    void sessionVault.save(session).catch(() => false);
+  },
+  onSessionExpired: () => {
+    handleCloudSessionExpired();
+  },
+});
 let cachedCloudProjects = [];
 let cachedCloudAuditByProject = new Map();
+let cachedFolderScanByPath = new Map();
+let cachedGitByPath = new Map();
+let cachedDownloadsScan = { atMs: 0, items: [] };
+let lastLoginError = null;
 // Strictly RAM-only per-project launch keys vault (never written to disk, SQLite, Git, or MapMyApp cloud!)
 const launchEnvVaultByProject = new Map();
 const launchServiceChecksByProject = new Map();
+
+function getLinkedWorkspacePathForProject(projectId) {
+  if (!projectId) return null;
+  try {
+    const persisted = loadPersistedState();
+    const match = persisted.workspaces.find((w) => w && w.cloudProjectId === projectId);
+    if (match?.isolatedFolderPath && fs.existsSync(match.isolatedFolderPath)) {
+      return match.isolatedFolderPath;
+    }
+  } catch {
+    // Non-fatal
+  }
+  return null;
+}
+
+function handleCloudSessionExpired() {
+  autopilotBridge.stop();
+  cachedCloudProjects = [];
+  cachedCloudAuditByProject.clear();
+  if (ramSession.sessionId) {
+    try {
+      tokenVault.clearSession(ramSession.sessionId);
+    } catch {
+      // Ignore already cleared session
+    }
+  }
+  ramSession = {
+    authenticated: false,
+    sessionMode: 'SIGNED_OUT',
+    sessionId: null,
+    founderName: null,
+    emailMasked: null,
+  };
+  lastLoginError =
+    'Your MapMyApp sign-in expired. Click Reconnect to MapMyApp below — your local app files are 100% safe.';
+  void sessionVault.clear().catch(() => false);
+}
 
 function getProjectLaunchEnvVars(projectId) {
   const key = String(projectId || 'default').trim() || 'default';
@@ -601,14 +651,21 @@ async function checkGcloudStatus(force = false) {
 }
 
 function getDefaultFolderSuggestion() {
-  const pluginRepo = path.join(os.homedir(), 'Documents', 'MapMyApp_Antigravity_Plugin');
-  if (fs.existsSync(pluginRepo)) return pluginRepo;
+  const appsRoot = path.join(os.homedir(), 'Documents', 'MapMyApp_Apps');
+  if (fs.existsSync(appsRoot)) return appsRoot;
   return path.join(os.homedir(), 'Documents');
 }
 
-function scanDownloadsForBuildPacks() {
+function scanDownloadsForBuildPacks(force = false) {
+  const now = Date.now();
+  if (!force && now - cachedDownloadsScan.atMs < 60_000) {
+    return cachedDownloadsScan.items;
+  }
   const downloadsDir = path.join(os.homedir(), 'Downloads');
-  if (!fs.existsSync(downloadsDir)) return [];
+  if (!fs.existsSync(downloadsDir)) {
+    cachedDownloadsScan = { atMs: now, items: [] };
+    return [];
+  }
   try {
     const entries = fs
       .readdirSync(downloadsDir, { withFileTypes: true })
@@ -637,20 +694,33 @@ function scanDownloadsForBuildPacks() {
         return b.mtimeMs - a.mtimeMs;
       })
       .slice(0, 5);
-    return entries.map(({ fileName, fullPath, friendlyName, looksLikeMapMyApp }) => ({
+    const items = entries.map(({ fileName, fullPath, friendlyName, looksLikeMapMyApp }) => ({
       fileName,
       fullPath,
       friendlyName,
       looksLikeMapMyApp,
     }));
+    cachedDownloadsScan = { atMs: now, items };
+    return items;
   } catch {
-    return [];
+    return cachedDownloadsScan.items;
   }
 }
 
 async function openNativeZipPicker() {
+  if (process.platform === 'darwin') {
+    const res = await execFileAsync(
+      'osascript',
+      [
+        '-e',
+        'POSIX path of (choose file with prompt "Choose your MapMyApp Build Pack (.zip)" of type {"zip"})',
+      ],
+      120000,
+    );
+    return res.ok && res.out ? res.out.trim() : null;
+  }
   if (process.platform !== 'win32') {
-    throw new Error('Visual file picker is currently supported on Windows.');
+    throw new Error('Visual file picker is supported on Windows and macOS.');
   }
   const script = [
     'Add-Type -AssemblyName System.Windows.Forms',
@@ -670,8 +740,16 @@ async function openNativeZipPicker() {
 }
 
 async function openNativeFolderPicker() {
+  if (process.platform === 'darwin') {
+    const res = await execFileAsync(
+      'osascript',
+      ['-e', 'POSIX path of (choose folder with prompt "Choose your existing app folder")'],
+      120000,
+    );
+    return res.ok && res.out ? res.out.trim() : null;
+  }
   if (process.platform !== 'win32') {
-    throw new Error('Visual folder picker is currently supported on Windows.');
+    throw new Error('Visual folder picker is supported on Windows and macOS.');
   }
   const script = [
     'Add-Type -AssemblyName System.Windows.Forms',
@@ -714,37 +792,66 @@ async function safelyImportBuildPackZip(zipPath, customName) {
   }
   fs.mkdirSync(destFolder, { recursive: true });
 
-  // Safe zip-slip checked extraction using .NET ZipFile on Windows
-  const psScript = [
-    'Add-Type -AssemblyName System.IO.Compression.FileSystem',
-    `$zipPath = '${absZip.replaceAll("'", "''")}'`,
-    `$destRoot = [System.IO.Path]::GetFullPath('${destFolder.replaceAll("'", "''")}')`,
-    '$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)',
-    'try {',
-    '  foreach ($entry in $archive.Entries) {',
-    '    if ($entry.FullName -match "(^|[\\\\/])\\.\\.([\\\\/]|$)" -or $entry.FullName.StartsWith("/") -or $entry.FullName.StartsWith("\\") -or $entry.FullName.Contains(":")) {',
-    '      throw "Unsafe zip path blocked"',
-    '    }',
-    '    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $entry.FullName))',
-    '    if (-not $target.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) {',
-    '      throw "Zip path escaped target folder"',
-    '    }',
-    '    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
-    '      [System.IO.Directory]::CreateDirectory($target) | Out-Null',
-    '    } else {',
-    '      $parent = [System.IO.Path]::GetDirectoryName($target)',
-    '      if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }',
-    '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)',
-    '    }',
-    '  }',
-    '} finally { $archive.Dispose() }',
-  ].join('\n');
+  // Cross-platform safe zip-slip checked extraction (Windows .NET ZipFile / macOS & Linux python3 zipfile)
+  let extractRes;
+  if (process.platform === 'win32') {
+    const psScript = [
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      `$zipPath = '${absZip.replaceAll("'", "''")}'`,
+      `$destRoot = [System.IO.Path]::GetFullPath('${destFolder.replaceAll("'", "''")}')`,
+      `$destRootWithSep = $destRoot.TrimEnd('\\', '/') + [System.IO.Path]::DirectorySeparatorChar`,
+      '$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)',
+      'try {',
+      '  foreach ($entry in $archive.Entries) {',
+      '    if ($entry.FullName -match "(^|[\\\\/])\\.\\.([\\\\/]|$)" -or $entry.FullName.StartsWith("/") -or $entry.FullName.StartsWith("\\") -or $entry.FullName.Contains(":")) {',
+      '      throw "Unsafe zip path blocked"',
+      '    }',
+      '    $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $entry.FullName))',
+      '    if (-not $target.StartsWith($destRootWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {',
+      '      throw "Zip path escaped target folder"',
+      '    }',
+      '    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\\")) {',
+      '      [System.IO.Directory]::CreateDirectory($target) | Out-Null',
+      '    } else {',
+      '      $parent = [System.IO.Path]::GetDirectoryName($target)',
+      '      if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }',
+      '      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)',
+      '    }',
+      '  }',
+      '} finally { $archive.Dispose() }',
+    ].join('\n');
 
-  const extractRes = await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-Command', psScript],
-    30000,
-  );
+    extractRes = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', psScript],
+      30000,
+    );
+  } else {
+    const pyScript = [
+      'import os, stat, sys, zipfile',
+      'zip_path, dest_root = sys.argv[1], os.path.realpath(sys.argv[2])',
+      'dest_prefix = dest_root.rstrip(os.sep) + os.sep',
+      'with zipfile.ZipFile(zip_path, "r") as zf:',
+      '    for info in zf.infolist():',
+      '        name = info.filename',
+      '        if not name or name.startswith(("/", "\\\\")) or ":" in name or ".." in name.replace("\\\\", "/").split("/"):',
+      '            raise RuntimeError("Unsafe zip path blocked")',
+      '        if stat.S_ISLNK(info.external_attr >> 16):',
+      '            raise RuntimeError("Symlink entry blocked")',
+      '        target = os.path.realpath(os.path.join(dest_root, name))',
+      '        if target != dest_root and not target.startswith(dest_prefix):',
+      '            raise RuntimeError("Zip path escaped target folder")',
+      '        if name.endswith("/") or name.endswith("\\\\"):',
+      '            os.makedirs(target, exist_ok=True)',
+      '        else:',
+      '            os.makedirs(os.path.dirname(target), exist_ok=True)',
+      '            with zf.open(info, "r") as src, open(target, "wb") as dst:',
+      '                dst.write(src.read())',
+    ].join('\n');
+
+    extractRes = await execFileAsync('python3', ['-c', pyScript, absZip, destFolder], 30000);
+  }
+
   if (!extractRes.ok) {
     fs.rmSync(destFolder, { recursive: true, force: true });
     throw new Error('Could not safely unpack that zip file. Please make sure it is a valid MapMyApp Build Pack.');
@@ -773,22 +880,62 @@ async function safelyImportBuildPackZip(zipPath, customName) {
   return { finalFolder, friendlyName: baseName };
 }
 
+function scanBuildPackFolderCached(folderPath, force = false) {
+  if (!folderPath || !fs.existsSync(folderPath)) return { packetId: null, slices: [] };
+  const key = path.resolve(folderPath).toLowerCase();
+  const cached = cachedFolderScanByPath.get(key);
+  const now = Date.now();
+  if (!force && cached && now - cached.atMs < 20_000) {
+    return cached.data;
+  }
+  const data = scanBuildPackFolder(folderPath);
+  cachedFolderScanByPath.set(key, { atMs: now, data });
+  return data;
+}
+
+function scanGitAndSecretsCached(folderPath, force = false) {
+  if (!folderPath || !fs.existsSync(folderPath)) return scanGitAndSecrets(null);
+  const key = path.resolve(folderPath).toLowerCase();
+  const cached = cachedGitByPath.get(key);
+  const now = Date.now();
+  if (!force && cached && now - cached.atMs < 45_000) {
+    return cached.data;
+  }
+  const data = scanGitAndSecrets(folderPath);
+  cachedGitByPath.set(key, { atMs: now, data });
+  return data;
+}
+
 async function buildSnapshot(options = {}) {
+  const lightPoll = Boolean(options.lightPoll);
+  const forceRefresh = Boolean(options.refreshWorkspace);
+
+  // Prevent "Ghost Connected" state if cloudClient cleared its session after a 401
+  if (
+    ramSession.authenticated &&
+    ramSession.sessionMode === 'MAPMYAPP_CLOUD' &&
+    !cloudClient.isSignedIn()
+  ) {
+    handleCloudSessionExpired();
+  }
+
   const persisted = loadPersistedState();
   const workspaces = persisted.workspaces.map((ws) => {
-    const scanned = fs.existsSync(ws.isolatedFolderPath)
-      ? scanBuildPackFolder(ws.isolatedFolderPath)
-      : { packetId: ws.packetId ?? null, slices: [] };
-    const gitRes = fs.existsSync(ws.isolatedFolderPath)
-      ? tryGit(ws.isolatedFolderPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
-      : { ok: false, out: '' };
+    const scanned = scanBuildPackFolderCached(ws.isolatedFolderPath, forceRefresh);
+    const gitBranch =
+      !lightPoll && fs.existsSync(ws.isolatedFolderPath)
+        ? (() => {
+            const gitRes = tryGit(ws.isolatedFolderPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+            return gitRes.ok ? gitRes.out.trim() : ws.gitBranch || '';
+          })()
+        : ws.gitBranch || '';
     const sealed = scanned.slices.filter((s) => s.status === 'PASSED').length;
     return {
       workspaceId: ws.workspaceId,
       projectName: ws.projectName,
       linkedBlueprintTitle: ws.linkedBlueprintTitle || ws.projectName,
       isolatedFolderPath: ws.isolatedFolderPath,
-      gitBranch: gitRes.ok ? gitRes.out.trim() : ws.gitBranch || '',
+      gitBranch,
       isActive: ws.workspaceId === persisted.activeWorkspaceId,
       packetId: scanned.packetId ?? ws.packetId ?? null,
       totalSlices: scanned.slices.length,
@@ -797,14 +944,18 @@ async function buildSnapshot(options = {}) {
   });
 
   const activeWs = workspaces.find((w) => w.isActive) ?? null;
-  const activeScan =
-    activeWs && fs.existsSync(activeWs.isolatedFolderPath)
-      ? scanBuildPackFolder(activeWs.isolatedFolderPath)
-      : { packetId: null, slices: [] };
+  const activeScan = activeWs
+    ? scanBuildPackFolderCached(activeWs.isolatedFolderPath, forceRefresh)
+    : { packetId: null, slices: [] };
 
   const nextSlice = activeScan.slices.find((s) => s.status !== 'PASSED') ?? null;
-  const git = activeWs ? scanGitAndSecrets(activeWs.isolatedFolderPath) : scanGitAndSecrets(null);
-  const gcloud = await checkGcloudStatus(Boolean(options.refreshGcloud));
+  const git = activeWs
+    ? lightPoll
+      ? cachedGitByPath.get(path.resolve(activeWs.isolatedFolderPath).toLowerCase())?.data ??
+        scanGitAndSecrets(null)
+      : scanGitAndSecretsCached(activeWs.isolatedFolderPath, forceRefresh)
+    : scanGitAndSecrets(null);
+  const gcloud = lightPoll && cachedGcloud ? cachedGcloud : await checkGcloudStatus(Boolean(options.refreshGcloud));
 
   const finalSignOffApproved = Boolean(activeWs && persisted.finalSignOffByWs[activeWs.workspaceId]);
   const backedUpToGitHub = Boolean(activeWs && persisted.pushedByWs[activeWs.workspaceId]);
@@ -906,16 +1057,28 @@ async function buildSnapshot(options = {}) {
     launchRequirements: cloudAudit?.launchRequirements ?? null,
     loginError: lastLoginError,
     gcloud,
-    detectedDownloadsZips: scanDownloadsForBuildPacks(),
+    detectedDownloadsZips: lightPoll ? cachedDownloadsScan.items : scanDownloadsForBuildPacks(forceRefresh),
     defaultFolderSuggestion: getDefaultFolderSuggestion(),
     statusBanner,
   };
 }
 
 function stopRunningPreview() {
-  if (runningPreview.proc) {
+  const proc = runningPreview.proc;
+  if (proc) {
     try {
-      runningPreview.proc.kill();
+      if (process.platform === 'win32' && proc.pid) {
+        // Kill the entire child process tree (cmd.exe + npm + Vite/Node dev server) so ports are freed cleanly!
+        execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => {});
+      } else if (process.platform !== 'win32' && proc.pid) {
+        try {
+          process.kill(-proc.pid, 'SIGTERM');
+        } catch {
+          proc.kill();
+        }
+      } else {
+        proc.kill();
+      }
     } catch {
       // Ignore already exited process
     }
@@ -946,12 +1109,12 @@ async function startWorkspacePreview(folderPath) {
       cmd = npmBin;
       args = ['run', 'dev'];
       commandLabel = 'npm run dev';
-      fallbackUrl = 'http://127.0.0.1:5173';
+      fallbackUrl = 'http://localhost:5173';
     } else if (scripts.start) {
       cmd = npmBin;
       args = ['start'];
       commandLabel = 'npm start';
-      fallbackUrl = 'http://127.0.0.1:3000';
+      fallbackUrl = 'http://localhost:3000';
     }
   }
 
@@ -961,6 +1124,33 @@ async function startWorkspacePreview(folderPath) {
     );
   }
 
+  // If the builder agent (or a previous session) already has this app's preview
+  // running on localhost, attach straight to it instead of spawning a duplicate
+  // server that immediately crashes with EADDRINUSE.
+  const bridgeUrl = autopilotBridge.getState().previewUrl;
+  const candidateUrls = [
+    ...(bridgeUrl ? [bridgeUrl] : []),
+    fallbackUrl,
+    ...(fallbackUrl.includes('localhost') ? [fallbackUrl.replace('localhost', '127.0.0.1')] : []),
+    ...(fallbackUrl.includes('127.0.0.1') ? [fallbackUrl.replace('127.0.0.1', 'localhost')] : []),
+  ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+  for (const candidate of candidateUrls) {
+    if (await probeLocalPreviewUrl(candidate, 1_200)) {
+      runningPreview = {
+        proc: null,
+        url: candidate,
+        commandLabel: `${commandLabel} (already running)`,
+        workspacePath: abs,
+      };
+      autopilotBridge.updateLocalState({
+        previewUrl: candidate,
+        previewHealthy: true,
+      });
+      return { url: candidate, commandLabel: runningPreview.commandLabel };
+    }
+  }
+
   const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(cmd);
   const actualCmd = isWinBatch ? 'cmd.exe' : cmd;
   const actualArgs = isWinBatch ? ['/d', '/c', cmd, ...args] : args;
@@ -968,6 +1158,7 @@ async function startWorkspacePreview(folderPath) {
     cwd: abs,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
+    detached: process.platform !== 'win32',
     env: { ...process.env, PREVIEW_PORT: '4176' },
   });
 
@@ -990,6 +1181,21 @@ async function startWorkspacePreview(folderPath) {
   });
 
   if (!detectedUrl) {
+    for (const candidate of candidateUrls) {
+      if (await probeLocalPreviewUrl(candidate, 1_200)) {
+        runningPreview = {
+          proc: null,
+          url: candidate,
+          commandLabel: `${commandLabel} (already running)`,
+          workspacePath: abs,
+        };
+        autopilotBridge.updateLocalState({
+          previewUrl: candidate,
+          previewHealthy: true,
+        });
+        return { url: candidate, commandLabel: runningPreview.commandLabel };
+      }
+    }
     throw new Error('The local preview server exited before opening a local URL.');
   }
 
@@ -1488,9 +1694,8 @@ function getActiveWorkspaceRecord(persisted) {
   return persisted.workspaces.find((w) => w.workspaceId === persisted.activeWorkspaceId) ?? null;
 }
 
-let lastLoginError = null;
-
 function activateCloudSession(account) {
+  lastLoginError = null;
   if (ramSession.authenticated && ramSession.sessionMode === 'MAPMYAPP_CLOUD') {
     return;
   }
@@ -1514,10 +1719,44 @@ function activateCloudSession(account) {
   autopilotBridge.start();
 }
 
+async function restoreSavedCloudSessionOnStartup(attempt = 1) {
+  if (ramSession.authenticated || cloudClient.isSignedIn()) return;
+  try {
+    const saved = await sessionVault.load();
+    if (!saved) return;
+    if (!cloudClient.hydrateSession(saved)) {
+      await sessionVault.clear().catch(() => false);
+      return;
+    }
+    try {
+      const ok = await cloudClient.refreshSessionKeepAlive({ throwOnNetworkError: true });
+      if (ok && cloudClient.isSignedIn()) {
+        activateCloudSession(cloudClient.getAccount());
+        return;
+      }
+      // Confirmed invalid/expired (not a network outage)
+      cloudClient.clearMemorySession();
+      await sessionVault.clear().catch(() => false);
+    } catch {
+      // Transient network error (e.g., PC just woke from sleep & Wi-Fi is still reconnecting)
+      cloudClient.clearMemorySession();
+      if (attempt < 4) {
+        setTimeout(() => {
+          void restoreSavedCloudSessionOnStartup(attempt + 1);
+        }, 5_000 * attempt);
+      }
+    }
+  } catch {
+    // Non-fatal on cold boot
+  }
+}
+
 async function handleToolCall(toolName, args) {
   if (toolName === 'open_control_plane' || toolName === 'get_studio_state') {
     const refresh = Boolean(args.refreshWorkspace);
     const snapshot = await buildSnapshot({
+      lightPoll: toolName === 'get_studio_state' && !refresh,
+      refreshWorkspace: refresh,
       refreshCloudProjects: refresh,
       refreshCloudAudit: refresh,
     });
@@ -1760,6 +1999,8 @@ async function handleToolCall(toolName, args) {
   if (toolName === 'sign_out_session') {
     autopilotBridge.stop();
     await cloudClient.signOut();
+    await sessionVault.clear().catch(() => false);
+    lastLoginError = null;
     cachedCloudProjects = [];
     cachedCloudAuditByProject.clear();
     launchEnvVaultByProject.clear();
@@ -2109,7 +2350,7 @@ async function handleToolCall(toolName, args) {
     };
   }
 
-  if (toolName === 'start_local_preview') {
+  if (toolName === 'start_local_preview' || toolName === 'start_live_preview') {
     const persisted = loadPersistedState();
     const active = getActiveWorkspaceRecord(persisted);
     const folder = active?.isolatedFolderPath || autopilotBridge.getState().activeWorkspacePath;
@@ -2176,7 +2417,16 @@ async function handleToolCall(toolName, args) {
     const cloudAudit = activeProjectId ? cachedCloudAuditByProject.get(activeProjectId) || null : null;
     let previewUrl = runningPreview.url || bridgeState.previewUrl || null;
     if (!previewUrl) {
-      for (const candidate of ['http://127.0.0.1:4173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173']) {
+      for (const candidate of [
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:4176',
+        'http://127.0.0.1:4176',
+        'http://localhost:4173',
+        'http://127.0.0.1:4173',
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+      ]) {
         if (await probeLocalPreviewUrl(candidate, 450)) {
           previewUrl = candidate;
           break;
@@ -2474,7 +2724,17 @@ async function handleToolCall(toolName, args) {
       auditView?.session && Array.isArray(auditView?.slices)
         ? auditView.slices[auditView.session.current_slice_index] || null
         : null;
-    if (activeSlice?.slice_id && autopilotBridge.getState().buildState === 'RUNNING') {
+    if (nextAction === 'COMPLETED' || nextAction === 'READY_FOR_SIGN_OFF') {
+      autopilotBridge.updateLocalState({
+        activeProjectId: projectId,
+        buildState: 'COMPLETED',
+        currentSliceId: activeSlice?.slice_id ?? null,
+        statusMessage:
+          nextAction === 'READY_FOR_SIGN_OFF'
+            ? 'All slices sealed ✓ — ready for your Final Build Sign-Off on MapMyApp.ai!'
+            : summary?.latestSummary || 'All slices sealed and verified ✓',
+      });
+    } else if (activeSlice?.slice_id && autopilotBridge.getState().buildState === 'RUNNING') {
       autopilotBridge.recordActivity(
         `🔍 Reading ${activeSlice.slice_id}: ${activeSlice.title || 'active build step'}…`,
         { activeProjectId: projectId, currentSliceId: activeSlice.slice_id },
@@ -2727,9 +2987,12 @@ async function handleToolCall(toolName, args) {
 
     try {
       while (Date.now() - started < timeoutMs) {
-        // Keep the Single-Chef Lock, parked-waiter heartbeat & RAM session fresh even during a Coffee-Break Pause!
+        if (!cloudClient.isSignedIn()) {
+          throw new Error('Your MapMyApp sign-in expired. Click Reconnect to MapMyApp in the side panel.');
+        }
+        // Keep the Single-Chef Lock, parked-waiter heartbeat & session fresh even during a Coffee-Break Pause!
         autopilotBridge.markWaitOwnerHeartbeat(projectId);
-        if (Date.now() - lastKeepAliveMs >= 240_000) {
+        if (Date.now() - lastKeepAliveMs >= 20 * 60_000) {
           lastKeepAliveMs = Date.now();
           await cloudClient.refreshSessionKeepAlive().catch(() => false);
         }
@@ -2737,7 +3000,17 @@ async function handleToolCall(toolName, args) {
           await new Promise((r) => setTimeout(r, 3_500));
           continue;
         }
-        const auditView = await cloudClient.getAuditBuildView(projectId);
+        let auditView;
+        try {
+          auditView = await cloudClient.getAuditBuildView(projectId);
+        } catch (pollErr) {
+          if (!cloudClient.isSignedIn()) {
+            throw pollErr;
+          }
+          // Transient Wi-Fi or cloud hiccup — stay parked quietly and retry in 5 seconds!
+          await new Promise((r) => setTimeout(r, 5_000));
+          continue;
+        }
         const nextAction = classifyNextAutopilotAction(auditView, autopilotBridge.getState().pausedByOwner);
         if (
           nextAction === 'WAIT_FOR_SLICE_001_APPROVAL' ||
@@ -2932,7 +3205,10 @@ async function handleRequest(req) {
   }
 }
 
-process.on('exit', () => {
+let shutdownStarted = false;
+function cleanupOnShutdown() {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
   launchEnvVaultByProject.clear();
   launchServiceChecksByProject.clear();
   autopilotBridge.stop();
@@ -2942,11 +3218,26 @@ process.on('exit', () => {
   } catch {
     // Ignore shutdown errors
   }
+}
+
+process.on('exit', cleanupOnShutdown);
+process.on('SIGINT', () => {
+  cleanupOnShutdown();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  cleanupOnShutdown();
+  process.exit(0);
 });
 
 restorePersistedWorkspaceToBridge();
+void restoreSavedCloudSessionOnStartup();
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => {
+  cleanupOnShutdown();
+  process.exit(0);
+});
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
