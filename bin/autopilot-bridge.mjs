@@ -12,6 +12,7 @@ import {
   inspectWorkspaceCloudStatus,
 } from './cloudrun-autopilot.mjs';
 import { cleanLaunchEnvValue, mapEnvKeyToServiceId } from './launch-service-checks.mjs';
+import { archiveSleepyAutopilotBuilders } from './archive-sleepy-builders.mjs';
 
 export function sanitizeLocalPreviewUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -89,7 +90,7 @@ export function buildAutopilotLoopPrompt({
     `IMPORTANT: Work STRICTLY inside "${workspacePath}". Never touch any other folder or repo, and NEVER push to GitHub or deploy to cloud without explicit owner command.`,
     '',
     `Autopilot Loop Protocol:`,
-    `0. Live Status Tracker & Relay Handoff: Call "autopilot_ping" with projectId="${projectId}" and a short plain-English 1-line update whenever you start a major step ("Reading ${sliceId || 'slice'} instructions...", "Writing app code & database guards...", "Running automated tests...", "Saving local checkpoint commit...", "Sending proof receipt to MapMyApp Inspector...") so the founder sees live progress on MapMyApp.ai! On startup, you may also run the tiny relay-handoff helper ("node C:/Users/shops/.gemini/config/plugins/mapmyapp-control-plane/bin/archive-sleepy-builders.mjs") once to cleanly tuck any older asleep (IDLE) Autopilot chats into Archive. IMPORTANT: If ANY MapMyApp tool ever returns paused=true or nextAction="PAUSED", stop editing files immediately and call "autopilot_wait_owner" (projectId="${projectId}") to stay parked quietly on a coffee break until the founder clicks Resume — do NOT end your turn so the exact same builder chat resumes!`,
+    `0. Right Side Pane & Live Status Tracker: Call "open_control_plane" once so the MapMyApp Control Plane stays open in Antigravity's right side pane, and call "autopilot_ping" with projectId="${projectId}" and a short plain-English 1-line update whenever you start a major step ("Reading ${sliceId || 'slice'} instructions...", "Writing app code & database guards...", "Running automated tests...", "Saving local checkpoint commit...", "Sending proof receipt to MapMyApp Inspector...") so the founder sees live progress on MapMyApp.ai! IMPORTANT: If ANY MapMyApp tool ever returns paused=true or nextAction="PAUSED", stop editing files immediately and call "autopilot_wait_owner" (projectId="${projectId}") to stay parked quietly on a coffee break until the founder clicks Resume — do NOT end your turn so the exact same builder chat resumes!`,
     `1. Call "autopilot_status" with projectId="${projectId}" to read the current authorized slice, standing rules, and active MapMyApp prompt.`,
     `2. Build ONLY the single active slice inside "${workspacePath}", honor every standing rule and guardrail, run real local tests/typecheck/lint/build, write docs/mapmyapp-packet/receipts/<slice>-receipt.md, and create ONE clean local Git save-game commit on the feature branch.`,
     `3. Live Preview Rule: As soon as your app shell runs on localhost, keep the local preview server running on localhost and call "autopilot_report_preview" with projectId="${projectId}" and the exact http://localhost:<port> URL so the founder can click "Preview Your App" right from MapMyApp.ai!`,
@@ -253,10 +254,13 @@ export class AutopilotBridgeController {
     this.#writeLocks(locks);
   }
 
-  #hasActiveBuilderLock(projectId, workspacePath) {
+  #hasActiveBuilderLock(projectId, workspacePath, targetSliceId = null) {
     if (!projectId) return false;
     const lock = this.#readLocks()[projectId];
     if (!lock || lock.paused) return false;
+    if (lock.sliceId && targetSliceId && lock.sliceId !== targetSliceId) {
+      return false;
+    }
     const now = Date.now();
     const lastActiveMs = Number(lock.lastActiveAtMs || lock.startedAtMs || 0);
     const recentlyActive = lastActiveMs > 0 && now - lastActiveMs >= 0 && now - lastActiveMs < 15 * 60_000;
@@ -276,6 +280,14 @@ export class AutopilotBridgeController {
     }
     this.#state = { ...this.#state, ...patch };
     this.#lastActivityMs = Date.now();
+    const targetProjectId = patch.activeProjectId || this.#state.activeProjectId;
+    if (
+      (patch.buildState === 'COMPLETED' || patch.buildState === 'IDLE') &&
+      targetProjectId &&
+      !this.hasLiveParkedWaiter(targetProjectId)
+    ) {
+      this.#setProjectLock(targetProjectId, null);
+    }
     if (typeof patch.statusMessage === 'string' && !patch.statusMessage.startsWith('🔔')) {
       this.#approvalNoticeShown = false;
     }
@@ -293,7 +305,11 @@ export class AutopilotBridgeController {
         this.#scanWorkspaceLatestMtime(this.#state.activeWorkspacePath),
       );
     }
-    if (this.#state.activeProjectId && !this.#state.pausedByOwner) {
+    const isTerminalOrPaused =
+      patch.buildState === 'COMPLETED' ||
+      patch.buildState === 'IDLE' ||
+      patch.buildState === 'PAUSED';
+    if (this.#state.activeProjectId && !this.#state.pausedByOwner && !isTerminalOrPaused) {
       this.#touchProjectLock(this.#state.activeProjectId, {
         sliceId: patch.currentSliceId || this.#state.currentSliceId,
       });
@@ -382,7 +398,11 @@ export class AutopilotBridgeController {
       return { claimed: false, reason: 'MISMATCHED_LAUNCH_ID' };
     }
     if (pending.claimed) {
-      return { claimed: false, reason: 'ALREADY_CLAIMED' };
+      const claimedMs = Date.parse(pending.claimedAt || '');
+      const claimStale = Number.isFinite(claimedMs) && Date.now() - claimedMs >= 20_000;
+      if (!claimStale) {
+        return { claimed: false, reason: 'ALREADY_CLAIMED' };
+      }
     }
     pending.claimed = true;
     pending.claimedAt = new Date().toISOString();
@@ -626,7 +646,7 @@ export class AutopilotBridgeController {
       const res = await this.#deps.cloudClient.sendBridgeHeartbeat({
         client_instance_id: this.#clientInstanceId,
         client_label: 'Google Antigravity',
-        plugin_version: '0.3.0',
+        plugin_version: '1.0.0',
         active_project_id: this.#state.activeProjectId,
         active_project_name: this.#state.activeProjectName,
         active_workspace_path: this.#state.activeWorkspacePath,
@@ -683,7 +703,7 @@ export class AutopilotBridgeController {
           this.#state.statusMessage = `🔔 Still working quietly in Antigravity — peek at "${label}" just in case a permission popup is waiting for Always Allow (otherwise it's just thinking through a big step!).`;
         }
       }
-      if (Date.now() - this.#lastSessionKeepAliveMs >= 240_000) {
+      if (Date.now() - this.#lastSessionKeepAliveMs >= 20 * 60_000) {
         this.#lastSessionKeepAliveMs = Date.now();
         if (typeof this.#deps.cloudClient.refreshSessionKeepAlive === 'function') {
           await this.#deps.cloudClient.refreshSessionKeepAlive().catch(() => false);
@@ -727,6 +747,7 @@ export class AutopilotBridgeController {
 
       if (jobType === 'START_BUILD') {
         this.#state.pausedByOwner = false;
+        this.#state.pendingLaunch = null;
         this.#state.activeProjectId = projectId;
         this.#state.activeProjectName = projectName;
         this.#state.buildState = 'PREPARING';
@@ -761,6 +782,7 @@ export class AutopilotBridgeController {
           title: `MapMyApp Build — ${projectName}`,
           prompt,
         });
+        void archiveSleepyAutopilotBuilders().catch(() => undefined);
 
         if (conv.launched) {
           this.#state.pendingLaunch = null;
@@ -813,7 +835,14 @@ export class AutopilotBridgeController {
       }
 
       if (jobType === 'APPROVE_SLICE_001' || jobType === 'RESUME_BUILD') {
+        const priorBuildState = this.#state.buildState;
+        const requestedSliceId =
+          typeof payload.slice_id === 'string' && payload.slice_id.trim()
+            ? payload.slice_id.trim()
+            : null;
+        const forceWakeFix = payload.force_wake_fix === true;
         this.#state.pausedByOwner = false;
+        this.#state.pendingLaunch = null;
         this.#state.activeProjectId = projectId;
         this.#state.activeProjectName = projectName;
         this.#state.buildState = 'RUNNING';
@@ -825,12 +854,22 @@ export class AutopilotBridgeController {
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
+        const wokeParked = this.hasLiveParkedWaiter(projectId);
+        if (
+          !wokeParked &&
+          (forceWakeFix ||
+            priorBuildState === 'COMPLETED' ||
+            priorBuildState === 'PAUSED' ||
+            priorBuildState === 'IDLE')
+        ) {
+          this.#setProjectLock(projectId, null);
+        }
+
         if (
           (jobType === 'RESUME_BUILD' || jobType === 'APPROVE_SLICE_001') &&
-          (this.hasLiveParkedWaiter(projectId) ||
-            this.#hasActiveBuilderLock(projectId, setup.workspacePath))
+          (wokeParked ||
+            this.#hasActiveBuilderLock(projectId, setup.workspacePath, requestedSliceId))
         ) {
-          const wokeParked = this.hasLiveParkedWaiter(projectId);
           this.#state.buildState = 'RUNNING';
           this.#state.statusMessage = wokeParked
             ? `☕ Woke up your existing Antigravity builder for "${projectName}" right where it paused…`
@@ -929,6 +968,7 @@ export class AutopilotBridgeController {
           title: `MapMyApp Autopilot — ${projectName} (${sliceId})`,
           prompt,
         });
+        void archiveSleepyAutopilotBuilders().catch(() => undefined);
 
         if (conv.launched) {
           this.#state.pendingLaunch = null;
@@ -1203,11 +1243,14 @@ export class AutopilotBridgeController {
         }
 
         const currentAttempts = this.#deployFixAttemptsByProject.get(projectId) || 0;
-        // Keep the RAM session & heartbeat alive during 1-3 minute Cloud Run builds so
-        // the founder is never unexpectedly signed out when deployment completes!
+        // Keep the heartbeat alive during 1-3 minute Cloud Run builds so MapMyApp.ai
+        // never flips to "Waiting for Antigravity" while deployment is running!
         const deployKeepAlive = setInterval(() => {
-          if (typeof this.#deps.cloudClient.refreshSessionKeepAlive === 'function') {
-            void this.#deps.cloudClient.refreshSessionKeepAlive().catch(() => false);
+          if (Date.now() - this.#lastSessionKeepAliveMs >= 20 * 60_000) {
+            this.#lastSessionKeepAliveMs = Date.now();
+            if (typeof this.#deps.cloudClient.refreshSessionKeepAlive === 'function') {
+              void this.#deps.cloudClient.refreshSessionKeepAlive().catch(() => false);
+            }
           }
           void this.sendHeartbeatOnce({ claimNextJob: false });
         }, 25_000);

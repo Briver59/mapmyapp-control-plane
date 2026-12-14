@@ -27,11 +27,20 @@ export class MapMyAppCloudClient {
   #csrfToken = null;
   #account = null;
   #pendingLogin = null;
+  #refreshPromise = null;
+  #onSessionUpdated = null;
+  #onSessionExpired = null;
 
-  constructor(baseUrl) {
+  constructor(baseUrl, options = {}) {
     const parsed = new URL(baseUrl);
     this.#baseUrl = parsed.origin;
     this.#origin = parsed.origin;
+    if (typeof options.onSessionUpdated === 'function') {
+      this.#onSessionUpdated = options.onSessionUpdated;
+    }
+    if (typeof options.onSessionExpired === 'function') {
+      this.#onSessionExpired = options.onSessionExpired;
+    }
   }
 
   get baseUrl() {
@@ -44,6 +53,51 @@ export class MapMyAppCloudClient {
 
   getAccount() {
     return this.#account ? { ...this.#account } : null;
+  }
+
+  exportSession() {
+    if (!this.isSignedIn()) return null;
+    return {
+      baseUrl: this.#baseUrl,
+      cookiePair: this.#cookiePair,
+      csrfToken: this.#csrfToken,
+      account: this.getAccount(),
+      savedAt: new Date().toISOString(),
+    };
+  }
+
+  hydrateSession(session) {
+    if (!session || typeof session.cookiePair !== 'string' || typeof session.csrfToken !== 'string') {
+      return false;
+    }
+    const cookiePair = session.cookiePair.trim();
+    const csrfToken = session.csrfToken.trim();
+    if (!cookiePair || !cookiePair.includes('=') || !csrfToken) return false;
+    this.#cookiePair = cookiePair;
+    this.#csrfToken = csrfToken;
+    this.#account = session.account ? { ...session.account } : { displayName: 'MapMyApp Founder', email: '', expiresAt: null };
+    return true;
+  }
+
+  #notifySessionUpdated() {
+    if (!this.#onSessionUpdated || !this.isSignedIn()) return;
+    try {
+      void Promise.resolve(this.#onSessionUpdated(this.exportSession())).catch(() => undefined);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  #notifySessionExpired(reason = 'EXPIRED') {
+    this.#cookiePair = null;
+    this.#csrfToken = null;
+    this.#account = null;
+    if (!this.#onSessionExpired) return;
+    try {
+      void Promise.resolve(this.#onSessionExpired(reason)).catch(() => undefined);
+    } catch {
+      // Non-fatal
+    }
   }
 
   clearMemorySession() {
@@ -98,6 +152,7 @@ export class MapMyAppCloudClient {
     const rotatedCookie = extractCookiePair(setCookie);
     if (rotatedCookie) {
       this.#cookiePair = rotatedCookie;
+      this.#notifySessionUpdated();
     }
 
     if (res.status === 403 && !options.allowUnauthenticated && !options._retriedAfterRefresh) {
@@ -115,11 +170,9 @@ export class MapMyAppCloudClient {
         }
       }
       if (!options.allowUnauthenticated) {
-        this.#cookiePair = null;
-        this.#csrfToken = null;
-        this.#account = null;
+        this.#notifySessionExpired('HTTP_401');
       }
-      throw new Error('Your MapMyApp sign-in expired. Click Sign In with MapMyApp to reconnect — your local work is safe.');
+      throw new Error('Your MapMyApp sign-in expired. Click Reconnect to MapMyApp — your local work is safe.');
     }
 
     if (!res.ok) {
@@ -148,36 +201,97 @@ export class MapMyAppCloudClient {
   }
 
   /**
-   * Silently refreshes the in-memory session cookie & CSRF token via GET /api/session
-   * so long builds or Cloud Run deploys never unexpectedly log the founder out.
+   * Truly extends and rotates the 8-hour MapMyApp session cookie via POST /api/session/refresh
+   * (serialized with a single-flight lock so concurrent heartbeats never race on cookie rotation).
+   * Falls back to GET /api/session first if a CSRF mismatch occurred so rotation succeeds cleanly.
    */
-  async refreshSessionKeepAlive() {
+  async refreshSessionKeepAlive({ throwOnNetworkError = false } = {}) {
     if (!this.#cookiePair) return false;
-    try {
-      const res = await fetch(`${this.#baseUrl}/api/session`, {
-        method: 'GET',
-        headers: {
-          accept: 'application/json',
-          cookie: this.#cookiePair,
-        },
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) return false;
-      const setCookie =
-        typeof res.headers.getSetCookie === 'function'
-          ? res.headers.getSetCookie()
-          : res.headers.get('set-cookie');
-      const rotated = extractCookiePair(setCookie);
-      if (rotated) this.#cookiePair = rotated;
-      const body = await res.json().catch(() => ({}));
-      if (body?.authenticated === false) return false;
-      if (typeof body?.csrf_token === 'string' && body.csrf_token.trim()) {
-        this.#csrfToken = body.csrf_token.trim();
-      }
-      return Boolean(this.#cookiePair && this.#csrfToken);
-    } catch {
-      return false;
+    if (this.#refreshPromise) {
+      return await this.#refreshPromise;
     }
+
+    const doRotate = async () => {
+      try {
+        const sendRefresh = async () =>
+          fetch(`${this.#baseUrl}/api/session/refresh`, {
+            method: 'POST',
+            headers: {
+              accept: 'application/json',
+              origin: this.#origin,
+              'content-type': 'application/json',
+              cookie: this.#cookiePair,
+              ...(this.#csrfToken ? { 'x-mma-csrf': this.#csrfToken } : {}),
+            },
+            body: '{}',
+            signal: AbortSignal.timeout(12_000),
+          });
+
+        let res = await sendRefresh();
+
+        // If CSRF drifted (403), read current valid CSRF via GET /api/session and retry rotation once.
+        if (res.status === 403) {
+          const probe = await fetch(`${this.#baseUrl}/api/session`, {
+            method: 'GET',
+            headers: {
+              accept: 'application/json',
+              cookie: this.#cookiePair,
+            },
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (probe.ok) {
+            const probeBody = await probe.json().catch(() => ({}));
+            if (typeof probeBody?.csrf_token === 'string' && probeBody.csrf_token.trim()) {
+              this.#csrfToken = probeBody.csrf_token.trim();
+              res = await sendRefresh();
+            }
+          } else if (probe.status === 401) {
+            this.#notifySessionExpired('REFRESH_401');
+            return false;
+          }
+        }
+
+        if (res.status === 401) {
+          this.#notifySessionExpired('REFRESH_401');
+          return false;
+        }
+        if (!res.ok) return false;
+
+        const setCookie =
+          typeof res.headers.getSetCookie === 'function'
+            ? res.headers.getSetCookie()
+            : res.headers.get('set-cookie');
+        const rotated = extractCookiePair(setCookie);
+        if (rotated) this.#cookiePair = rotated;
+        const body = await res.json().catch(() => ({}));
+        if (body?.authenticated === false) {
+          this.#notifySessionExpired('REFRESH_UNAUTHENTICATED');
+          return false;
+        }
+        if (typeof body?.csrf_token === 'string' && body.csrf_token.trim()) {
+          this.#csrfToken = body.csrf_token.trim();
+        }
+        if (body?.account || body?.session?.expires_at) {
+          this.#account = {
+            displayName: body?.account?.display_name || this.#account?.displayName || 'MapMyApp Founder',
+            email: body?.account?.email || this.#account?.email || '',
+            expiresAt: body?.session?.expires_at || this.#account?.expiresAt || null,
+          };
+        }
+        const ok = Boolean(this.#cookiePair && this.#csrfToken);
+        if (ok) this.#notifySessionUpdated();
+        return ok;
+      } catch (err) {
+        if (throwOnNetworkError) throw err;
+        // Transient network hiccup (e.g., PC waking from sleep) — preserve in-memory session!
+        return false;
+      }
+    };
+
+    this.#refreshPromise = doRotate().finally(() => {
+      this.#refreshPromise = null;
+    });
+    return await this.#refreshPromise;
   }
 
   async startBrowserPkceLogin() {
@@ -233,6 +347,7 @@ export class MapMyAppCloudClient {
           email: exchanged.json?.account?.email || '',
           expiresAt: exchanged.json?.session?.expires_at || null,
         };
+        this.#notifySessionUpdated();
 
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html>

@@ -270,8 +270,16 @@ export async function evaluateCloudRunPreflight(workspacePath, gitInfo = null) {
     );
   }
   if (!pillar3Ok) {
+    const formattedFindings = (secretScan?.findings || [])
+      .slice(0, 2)
+      .map((f) =>
+        typeof f === 'string'
+          ? f
+          : `${f?.file || 'project file'}${f?.reason ? ` (${f.reason})` : ''}`,
+      )
+      .join('; ');
     fixTasks.push(
-      `Remove any hardcoded secrets or API keys from project files and read them from environment variables instead (${(secretScan?.findings || []).slice(0, 2).join('; ')}).`,
+      `Remove any hardcoded secrets or API keys from project files and read them from environment variables instead${formattedFindings ? ` (${formattedFindings})` : ''}.`,
     );
   }
   if (!pillar4Ok) {
