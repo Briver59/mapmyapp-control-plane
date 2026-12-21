@@ -1529,7 +1529,7 @@ var PLUGIN_PUBLISHER_METADATA = Object.freeze({
   pluginName: "mapmyapp-control-plane",
   displayName: "MapMyApp Control Plane",
   publisher: "Digital Twin Media LLC (MapMyApp)",
-  productOwner: "Jack Perry",
+  productOwner: "MapMyApp.ai",
   soleDecisionAuthority: true,
   authProvider: "MAPMYAPP_COGNITO_PKCE",
   audience: "Non-technical founder building their own app",
