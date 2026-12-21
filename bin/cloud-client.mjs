@@ -419,12 +419,16 @@ export class MapMyAppCloudClient {
     for (const p of raw) {
       const id = String(p.project_id || p.id || '');
       if (!id) continue;
+      const packetProjectId =
+        typeof p.source_blueprint_project_id === 'string' && p.source_blueprint_project_id.trim()
+          ? p.source_blueprint_project_id.trim()
+          : id;
       let latestPacketId = null;
       let hasBuildPack = false;
       try {
         const rev = await this.#request(
           'GET',
-          `/api/projects/${encodeURIComponent(id)}/governed-packets/latest/review`,
+          `/api/projects/${encodeURIComponent(packetProjectId)}/governed-packets/latest/review`,
           { timeoutMs: 10_000 },
         );
         const pid = rev.json?.review?.packet_id || rev.json?.review?.packet?.packet_id || null;
@@ -437,6 +441,7 @@ export class MapMyAppCloudClient {
       }
       results.push({
         projectId: id,
+        packetProjectId,
         name: String(p.name || p.project_name || 'Untitled Project'),
         status: String(p.lifecycle_state || p.status || 'ACTIVE'),
         hasBuildPack,
@@ -611,6 +616,30 @@ export class MapMyAppCloudClient {
       },
     );
     return json?.audit ?? null;
+  }
+
+  async createBlueprintAddendum(projectId, payload) {
+    const { json } = await this.#request(
+      'POST',
+      `/api/projects/${encodeURIComponent(projectId)}/blueprint-addenda`,
+      {
+        body: {
+          title: payload?.title || '',
+          summary_plain_english: payload?.summary_plain_english || '',
+          ...(Array.isArray(payload?.changes) && payload.changes.length > 0
+            ? { changes: payload.changes }
+            : {}),
+          ...(Array.isArray(payload?.untouched) && payload.untouched.length > 0
+            ? { untouched: payload.untouched }
+            : {}),
+          ...(Array.isArray(payload?.affected_areas) && payload.affected_areas.length > 0
+            ? { affected_areas: payload.affected_areas }
+            : {}),
+          source_builder: 'antigravity',
+        },
+      },
+    );
+    return json ?? null;
   }
 
   async signOut() {

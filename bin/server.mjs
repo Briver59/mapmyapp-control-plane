@@ -74,6 +74,55 @@ function getLinkedWorkspacePathForProject(projectId) {
   return null;
 }
 
+async function downloadFixAttachmentsForActiveSlice(projectId, auditView, activeSlice) {
+  const downloadedFixAssets = [];
+  if (
+    !activeSlice?.is_fix_slice ||
+    !activeSlice?.fix_request_id ||
+    !Array.isArray(auditView?.fix_requests) ||
+    typeof cloudClient.downloadFixAttachmentBytes !== 'function'
+  ) {
+    return downloadedFixAssets;
+  }
+  const linkedFix = auditView.fix_requests.find(
+    (f) => f && f.fix_request_id === activeSlice.fix_request_id,
+  );
+  const workspaceDir =
+    autopilotBridge.getState().activeWorkspacePath || getLinkedWorkspacePathForProject(projectId);
+  if (!linkedFix || !Array.isArray(linkedFix.attachments) || !workspaceDir) {
+    return downloadedFixAssets;
+  }
+  const workspaceRoot = path.resolve(workspaceDir);
+  for (const att of linkedFix.attachments) {
+    const rel =
+      typeof att?.workspace_relative_path === 'string'
+        ? att.workspace_relative_path.replace(/\\/g, '/')
+        : '';
+    if (!rel.startsWith('public/uploads/mapmyapp/') || rel.includes('..')) continue;
+    const destAbs = path.resolve(workspaceRoot, rel);
+    if (!destAbs.startsWith(workspaceRoot + path.sep)) continue;
+    try {
+      if (!fs.existsSync(destAbs)) {
+        const bytes = await cloudClient.downloadFixAttachmentBytes(
+          projectId,
+          linkedFix.fix_request_id,
+          att.attachment_id,
+        );
+        if (bytes && bytes.length > 0) {
+          fs.mkdirSync(path.dirname(destAbs), { recursive: true });
+          fs.writeFileSync(destAbs, bytes);
+        }
+      }
+      if (fs.existsSync(destAbs)) {
+        downloadedFixAssets.push(rel);
+      }
+    } catch {
+      // Non-fatal; report what succeeded
+    }
+  }
+  return downloadedFixAssets;
+}
+
 function handleCloudSessionExpired() {
   autopilotBridge.stop();
   cachedCloudProjects = [];
@@ -152,24 +201,26 @@ function getProjectLaunchEnvKeyNames(projectId) {
   return Object.keys(getProjectLaunchEnvVars(projectId)).sort();
 }
 
-async function prepareCloudProjectWorkspace({ projectId, projectName, packetId }) {
+async function prepareCloudProjectWorkspace({ projectId, projectName, packetId, packetProjectId }) {
   const persisted = loadPersistedState();
   let existing = persisted.workspaces.find((w) => w.cloudProjectId === projectId);
   let resolvedPacketId = String(packetId || existing?.packetId || '').trim();
+  let downloadProjectId = String(packetProjectId || projectId).trim();
 
   if (!existing || !fs.existsSync(existing.isolatedFolderPath)) {
-    if (!resolvedPacketId) {
+    if (!resolvedPacketId || downloadProjectId === projectId) {
       const projects = await cloudClient.listProjects();
       cachedCloudProjects = projects;
       const found = projects.find((p) => p.projectId === projectId);
-      resolvedPacketId = found?.latestPacketId || '';
+      if (!resolvedPacketId) resolvedPacketId = found?.latestPacketId || '';
+      if (found?.packetProjectId) downloadProjectId = found.packetProjectId;
     }
     if (!resolvedPacketId) {
       throw new Error(
         'This project does not have an approved Build Pack yet. Finish approving your Blueprint on mapmyapp.ai first.',
       );
     }
-    const downloaded = await cloudClient.downloadAntigravityBuildPack(projectId, resolvedPacketId);
+    const downloaded = await cloudClient.downloadAntigravityBuildPack(downloadProjectId, resolvedPacketId);
     const tmpZip = path.join(os.tmpdir(), `mma-pack-${crypto.randomUUID()}.zip`);
     try {
       fs.writeFileSync(tmpZip, downloaded.buffer);
@@ -276,6 +327,8 @@ function classifyNextAutopilotAction(auditView, pausedByOwner) {
       return 'PAUSED';
     case 'AWAITING_GAP_SUBMISSION':
       return 'WAIT_FOR_SLICE_001_APPROVAL';
+    case 'AWAITING_SLICE_OWNER_APPROVAL':
+      return 'WAIT_FOR_OWNER_SLICE_APPROVAL';
     case 'AWAITING_UI_TAP_CHECK':
       return 'WAIT_FOR_SCREEN_CHECK';
     case 'HUMAN_TAKEOVER_REQUIRED':
@@ -284,6 +337,57 @@ function classifyNextAutopilotAction(auditView, pausedByOwner) {
       return 'CORRECTIVE_FIX';
     default:
       return 'NEXT_SLICE';
+  }
+}
+
+function ensureIsolatedRescueGitBranch(projectId, auditView) {
+  const packetId = String(auditView?.session?.packet_id || '');
+  const status = auditView?.session?.status || '';
+  if (!packetId.startsWith('RESCUE-') || status !== 'AWAITING_SLICE_RECEIPT') {
+    return null;
+  }
+  const workspacePath = getLinkedWorkspacePathForProject(projectId);
+  if (!workspacePath || !fs.existsSync(workspacePath)) {
+    return null;
+  }
+  try {
+    const inside = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: workspacePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 4_000,
+    }).trim();
+    if (inside !== 'true') return null;
+
+    const currentBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: workspacePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 4_000,
+    }).trim();
+
+    const safeSlug = packetId
+      .replace(/^RESCUE-/iu, '')
+      .toLowerCase()
+      .replaceAll(/[^a-z0-9._-]+/gu, '-')
+      .replace(/^-+|-+$/gu, '')
+      .slice(0, 48);
+    const targetBranch = `rescue/${safeSlug || 'session'}`;
+    if (currentBranch === targetBranch) {
+      return { branch: currentBranch, isolated: true, switched: false };
+    }
+    if (currentBranch.startsWith('rescue/')) {
+      return { branch: currentBranch, isolated: true, switched: false };
+    }
+    execFileSync('git', ['checkout', '-B', targetBranch], {
+      cwd: workspacePath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 6_000,
+    });
+    return { branch: targetBranch, isolated: true, switched: true };
+  } catch {
+    return null;
   }
 }
 
@@ -1286,9 +1390,9 @@ const TOOLS = [
   },
   {
     name: 'autopilot_wait_owner',
-    title: 'Wait for Owner Decision on MapMyApp.ai',
+    title: 'Wait for Owner Decision or Next Fix on MapMyApp.ai',
     description:
-      'Waits quietly while paused for Approve Slice 001, a 5-Second Live Screen Check, or 3/3 Fix Approval on MapMyApp.ai, returning as soon as the founder clicks.',
+      'Waits quietly while paused for Approve Slice 001, a 5-Second Live Screen Check, 3/3 Fix Approval, or the next Fix my Build! request (waitForNextFix=true) on MapMyApp.ai, waking the same builder chat as soon as the founder clicks.',
     annotations: { readOnlyHint: true, idempotentHint: true },
     inputSchema: {
       type: 'object',
@@ -1296,6 +1400,7 @@ const TOOLS = [
       properties: {
         projectId: { type: 'string' },
         timeoutSeconds: { type: 'number' },
+        waitForNextFix: { type: 'boolean' },
       },
     },
   },
@@ -1312,6 +1417,25 @@ const TOOLS = [
         projectId: { type: 'string' },
         previewUrl: { type: 'string' },
         healthy: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'autopilot_save_blueprint_update',
+    title: 'Save Direct Tweak Back to Living MapMyApp Blueprint',
+    description:
+      "Saves a completed tweak or change made directly in Google Antigravity back to the founder's living MapMyApp Digital Blueprint as an additive Change Order (AS-BUILT-00N). IMPORTANT: ONLY for Blueprint-originated projects (never Rescue / non-Blueprint apps). After finishing a direct founder tweak outside a MapMyApp Fix Work Order, ask with a clear YES / NO confirmation: 'Would you like to save this change to your MapMyApp.ai Blueprint?' — and ONLY call this tool if the founder explicitly clicks/says YES (never silently).",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['title', 'summaryPlainEnglish'],
+      properties: {
+        projectId: { type: 'string' },
+        title: { type: 'string' },
+        summaryPlainEnglish: { type: 'string' },
+        changes: { type: 'array', items: { type: 'string' } },
+        untouched: { type: 'array', items: { type: 'string' } },
+        affectedAreas: { type: 'array', items: { type: 'string' } },
       },
     },
   },
@@ -1577,6 +1701,14 @@ const TOOLS = [
     name: 'pause_autopilot_bridge',
     title: 'Pause MapMyApp Autopilot',
     description: 'App-only tool to pause the active MapMyApp autopilot bridge safely.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'clear_autopilot_status',
+    title: 'Clear Current Status Event',
+    description:
+      'App-only tool to clear the current displayed status message and start fresh in the MapMyApp panel without affecting saved files or active builds.',
     inputSchema: { type: 'object', properties: {} },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -2527,6 +2659,15 @@ async function handleToolCall(toolName, args) {
     };
   }
 
+  if (toolName === 'clear_autopilot_status') {
+    autopilotBridge.clearStatusEvent();
+    const snapshot = await buildSnapshot({ lightPoll: true });
+    return {
+      content: [{ type: 'text', text: 'Status event cleared.' }],
+      structuredContent: { snapshot },
+    };
+  }
+
   if (toolName === 'claim_autopilot_launch') {
     const result = autopilotBridge.claimPendingLaunch(
       typeof args.launchId === 'string' ? args.launchId : '',
@@ -2740,51 +2881,17 @@ async function handleToolCall(toolName, args) {
         { activeProjectId: projectId, currentSliceId: activeSlice.slice_id },
       );
     }
-    const downloadedFixAssets = [];
-    if (
-      activeSlice?.is_fix_slice &&
-      activeSlice?.fix_request_id &&
-      Array.isArray(auditView?.fix_requests) &&
-      typeof cloudClient.downloadFixAttachmentBytes === 'function'
-    ) {
-      const linkedFix = auditView.fix_requests.find(
-        (f) => f && f.fix_request_id === activeSlice.fix_request_id,
+    const downloadedFixAssets = await downloadFixAttachmentsForActiveSlice(
+      projectId,
+      auditView,
+      activeSlice,
+    );
+    const rescueBranchInfo = ensureIsolatedRescueGitBranch(projectId, auditView);
+    if (rescueBranchInfo?.switched) {
+      autopilotBridge.recordActivity(
+        `🛡️ Switched to isolated rescue branch ${rescueBranchInfo.branch} (main untouched)`,
+        { activeProjectId: projectId, currentSliceId: activeSlice?.slice_id ?? null },
       );
-      const workspaceDir =
-        autopilotBridge.getState().activeWorkspacePath ||
-        (typeof getLinkedWorkspacePathForProject === 'function'
-          ? getLinkedWorkspacePathForProject(projectId)
-          : null);
-      if (linkedFix && Array.isArray(linkedFix.attachments) && workspaceDir) {
-        const workspaceRoot = path.resolve(workspaceDir);
-        for (const att of linkedFix.attachments) {
-          const rel =
-            typeof att?.workspace_relative_path === 'string'
-              ? att.workspace_relative_path.replace(/\\/g, '/')
-              : '';
-          if (!rel.startsWith('public/uploads/mapmyapp/') || rel.includes('..')) continue;
-          const destAbs = path.resolve(workspaceRoot, rel);
-          if (!destAbs.startsWith(workspaceRoot + path.sep)) continue;
-          try {
-            if (!fs.existsSync(destAbs)) {
-              const bytes = await cloudClient.downloadFixAttachmentBytes(
-                projectId,
-                linkedFix.fix_request_id,
-                att.attachment_id,
-              );
-              if (bytes && bytes.length > 0) {
-                fs.mkdirSync(path.dirname(destAbs), { recursive: true });
-                fs.writeFileSync(destAbs, bytes);
-              }
-            }
-            if (fs.existsSync(destAbs)) {
-              downloadedFixAssets.push(rel);
-            }
-          } catch {
-            // Non-fatal; report what succeeded
-          }
-        }
-      }
     }
     return {
       content: [
@@ -2802,6 +2909,7 @@ async function handleToolCall(toolName, args) {
               standingRules: (auditView?.standing_decisions ?? []).map((r) => r.text),
               activePrompt: auditView?.active_prompt ?? null,
               pendingTapCheck: auditView?.pending_ui_tap_check ?? null,
+              ...(rescueBranchInfo ? { rescueBranch: rescueBranchInfo } : {}),
               ...(downloadedFixAssets.length > 0 ? { downloadedFixAssets } : {}),
             },
             null,
@@ -2873,12 +2981,15 @@ async function handleToolCall(toolName, args) {
     if (!projectId || !receiptText) throw new Error('Both projectId and receiptText are required.');
 
     // Local Slice-Mismatch Guard: prevent a builder from accidentally submitting a previous slice's receipt
+    let submittedSliceWasFix = false;
     try {
       const liveCheck = await cloudClient.getAuditBuildView(projectId);
-      const expectedSlice =
+      const preActiveSlice =
         liveCheck?.session && Array.isArray(liveCheck?.slices)
-          ? liveCheck.slices[liveCheck.session.current_slice_index]?.slice_id || null
+          ? liveCheck.slices[liveCheck.session.current_slice_index] || null
           : null;
+      submittedSliceWasFix = Boolean(preActiveSlice?.is_fix_slice);
+      const expectedSlice = preActiveSlice?.slice_id || null;
       if (expectedSlice && /^SLICE-\d{3}$/i.test(expectedSlice)) {
         const headerSliceMatches = receiptText.slice(0, 450).match(/\bSLICE-\d{3}\b/gi) || [];
         const normalizedExpected = expectedSlice.toUpperCase();
@@ -2948,13 +3059,18 @@ async function handleToolCall(toolName, args) {
       statusMessage: statusMsg,
     });
 
+    const completedFixStandby =
+      submittedSliceWasFix &&
+      (nextAction === 'COMPLETED' || nextAction === 'READY_FOR_SIGN_OFF');
+    const returnedNextAction = completedFixStandby ? 'WAIT_FOR_NEXT_FIX' : nextAction;
+
     return {
       content: [
         {
           type: 'text',
           text: JSON.stringify(
             {
-              nextAction,
+              nextAction: returnedNextAction,
               sessionStatus: auditView?.session?.status ?? null,
               sealedSlices: auditView?.session?.sealed_slice_count ?? 0,
               totalSlices: auditView?.session?.total_slices ?? 0,
@@ -2964,6 +3080,11 @@ async function handleToolCall(toolName, args) {
               latestSummary: summary?.latestSummary ?? null,
               activePrompt: auditView?.active_prompt ?? null,
               pendingTapCheck: auditView?.pending_ui_tap_check ?? null,
+              ...(completedFixStandby
+                ? {
+                    standbyInstruction: `Fix verified and sealed ✓! Give a brief 2-line plain-English summary of what you fixed, then IMMEDIATELY call autopilot_wait_owner(projectId="${projectId}", waitForNextFix=true) to stay parked quietly on standby so if the founder sends another Fix my Build! request, YOU wake up right here in this same chat!`,
+                  }
+                : {}),
             },
             null,
             2,
@@ -2979,8 +3100,9 @@ async function handleToolCall(toolName, args) {
     }
     const projectId = String(args.projectId || autopilotBridge.getState().activeProjectId || '').trim();
     if (!projectId) throw new Error('Missing projectId.');
+    const waitForNextFix = Boolean(args.waitForNextFix);
     // Wait patiently (default 25 min, max 60 min) so ONE single builder agent stays alive across
-    // founder screen checks & quick decisions without forcing 7 new tool approvals in a new chat!
+    // founder screen checks, quick decisions, and back-to-back Fix my Build! slices!
     const timeoutMs = Math.max(5_000, Math.min(Number(args.timeoutSeconds || 1500) * 1000, 3_600_000));
     const started = Date.now();
     let lastKeepAliveMs = Date.now();
@@ -2990,7 +3112,7 @@ async function handleToolCall(toolName, args) {
         if (!cloudClient.isSignedIn()) {
           throw new Error('Your MapMyApp sign-in expired. Click Reconnect to MapMyApp in the side panel.');
         }
-        // Keep the Single-Chef Lock, parked-waiter heartbeat & session fresh even during a Coffee-Break Pause!
+        // Keep the Single-Chef Lock, parked-waiter heartbeat & session fresh even during standby!
         autopilotBridge.markWaitOwnerHeartbeat(projectId);
         if (Date.now() - lastKeepAliveMs >= 20 * 60_000) {
           lastKeepAliveMs = Date.now();
@@ -3013,16 +3135,27 @@ async function handleToolCall(toolName, args) {
         }
         const nextAction = classifyNextAutopilotAction(auditView, autopilotBridge.getState().pausedByOwner);
         if (
+          waitForNextFix &&
+          (nextAction === 'COMPLETED' || nextAction === 'READY_FOR_SIGN_OFF')
+        ) {
+          // Stay quietly parked on standby waiting for the next Fix my Build! slice (keep buildState COMPLETED!)
+          await new Promise((r) => setTimeout(r, 3_500));
+          continue;
+        }
+        if (
           nextAction === 'WAIT_FOR_SLICE_001_APPROVAL' ||
+          nextAction === 'WAIT_FOR_OWNER_SLICE_APPROVAL' ||
           nextAction === 'WAIT_FOR_SCREEN_CHECK' ||
           nextAction === 'WAIT_FOR_3_OF_3_APPROVAL'
         ) {
           const waitingMsg =
             nextAction === 'WAIT_FOR_SLICE_001_APPROVAL'
-              ? 'Slice 000 check complete — click Approve & Start Autopilot (SLICE-001) on MapMyApp.ai!'
-              : nextAction === 'WAIT_FOR_SCREEN_CHECK'
-                ? 'Paused for your 5-second workflow check on MapMyApp.ai!'
-                : 'Paused at the 3/3 fix safety brake — approve 1 more fix on MapMyApp.ai.';
+              ? 'Slice 000 check complete — click Approve & Start Autopilot on MapMyApp.ai!'
+              : nextAction === 'WAIT_FOR_OWNER_SLICE_APPROVAL'
+                ? 'Paused for your plain-English Rescue fix approval on MapMyApp.ai (zero edits until approved).'
+                : nextAction === 'WAIT_FOR_SCREEN_CHECK'
+                  ? 'Paused for your 5-second workflow check on MapMyApp.ai!'
+                  : 'Paused at the 3/3 fix safety brake — approve 1 more fix on MapMyApp.ai.';
           const settled = await autopilotBridge.settlePendingLaunchForProject(projectId, {
             buildState: 'AWAITING_OWNER',
             statusMessage: waitingMsg,
@@ -3046,9 +3179,25 @@ async function handleToolCall(toolName, args) {
             auditView?.session && Array.isArray(auditView?.slices)
               ? auditView.slices[auditView.session.current_slice_index] || null
               : null;
+          const downloadedFixAssets =
+            nextAction === 'NEXT_SLICE' || nextAction === 'CORRECTIVE_FIX'
+              ? await downloadFixAttachmentsForActiveSlice(projectId, auditView, activeSlice)
+              : [];
+          const rescueBranchInfo =
+            nextAction === 'NEXT_SLICE'
+              ? ensureIsolatedRescueGitBranch(projectId, auditView)
+              : null;
+          if (rescueBranchInfo?.switched) {
+            autopilotBridge.recordActivity(
+              `🛡️ Switched to isolated rescue branch ${rescueBranchInfo.branch} (main untouched)`,
+              { activeProjectId: projectId, currentSliceId: activeSlice?.slice_id ?? null },
+            );
+          }
           autopilotBridge.recordActivity(
             nextAction === 'NEXT_SLICE'
-              ? `Owner approved ✓ — building ${activeSlice?.slice_id || 'next slice'}…`
+              ? waitForNextFix
+                ? `☕ Woke up your existing builder — starting ${activeSlice?.slice_id || 'next fix'}…`
+                : `Owner approved ✓ — building ${activeSlice?.slice_id || 'next slice'}…`
               : nextAction === 'CORRECTIVE_FIX'
                 ? `Applying fix on ${activeSlice?.slice_id || 'current slice'}…`
                 : 'Ready for Final Sign-Off on MapMyApp.ai!',
@@ -3071,6 +3220,7 @@ async function handleToolCall(toolName, args) {
                     sessionStatus: auditView?.session?.status ?? null,
                     activeSliceId: activeSlice?.slice_id ?? null,
                     activePrompt: auditView?.active_prompt ?? null,
+                    ...(downloadedFixAssets.length > 0 ? { downloadedFixAssets } : {}),
                   },
                   null,
                   2,
@@ -3089,11 +3239,19 @@ async function handleToolCall(toolName, args) {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({
-            nextAction: 'STILL_WAITING',
-            message:
-              'Still waiting for the founder to click on MapMyApp.ai. Call autopilot_wait_owner again right away to stay the same single builder agent (so the founder does not have to re-approve tools in a new chat).',
-          }),
+          text: JSON.stringify(
+            waitForNextFix
+              ? {
+                  nextAction: 'COMPLETED',
+                  message:
+                    'Standby window ended cleanly with no new Fix my Build! requests. You can end your turn now — a fresh builder will start automatically if the founder requests another fix later.',
+                }
+              : {
+                  nextAction: 'STILL_WAITING',
+                  message:
+                    'Still waiting for the founder to click on MapMyApp.ai. Call autopilot_wait_owner again right away to stay the same single builder agent (so the founder does not have to re-approve tools in a new chat).',
+                },
+          ),
         },
       ],
     };
@@ -3115,6 +3273,64 @@ async function handleToolCall(toolName, args) {
         {
           type: 'text',
           text: `Live preview URL ${safeUrl} reported to MapMyApp.ai — founder can click Preview Your App now!`,
+        },
+      ],
+    };
+  }
+
+  if (
+    toolName === 'autopilot_save_blueprint_update' ||
+    toolName === 'mapmyapp_autopilot_save_blueprint_update'
+  ) {
+    if (!cloudClient.isSignedIn()) {
+      throw new Error('Connect to MapMyApp in the MapMyApp Studio side panel first.');
+    }
+    const projectId = String(args.projectId || autopilotBridge.getState().activeProjectId || '').trim();
+    if (!projectId) {
+      throw new Error('Missing projectId — open or select your MapMyApp project in the side panel first.');
+    }
+    const title = String(args.title || '').trim();
+    const summaryPlainEnglish = String(
+      args.summaryPlainEnglish || args.summary_plain_english || args.summary || '',
+    ).trim();
+    if (title.length < 4 || summaryPlainEnglish.length < 8) {
+      throw new Error('Provide a short plain-English title (4+ chars) and summary (8+ chars).');
+    }
+    const cleanStringArray = (raw) =>
+      Array.isArray(raw) ? raw.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    const created = await cloudClient.createBlueprintAddendum(projectId, {
+      title,
+      summary_plain_english: summaryPlainEnglish,
+      changes: cleanStringArray(args.changes),
+      untouched: cleanStringArray(args.untouched),
+      affected_areas: cleanStringArray(args.affectedAreas || args.affected_areas),
+    });
+    const addendumNum = Number(created?.addendum?.addendum_number || 1);
+    const addendumCode = `AS-BUILT-${String(Math.max(1, addendumNum)).padStart(3, '0')}`;
+    autopilotBridge.recordActivity(`Saved ${addendumCode} ("${title}") back to your MapMyApp Blueprint ✓`, {
+      activeProjectId: projectId,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              status: 'SAVED_TO_BLUEPRINT',
+              addendum_code: addendumCode,
+              addendum_id: created?.addendum?.addendum_id ?? null,
+              project_id: projectId,
+              title: created?.addendum?.title ?? title,
+              summary_plain_english: created?.addendum?.summary_plain_english ?? summaryPlainEnglish,
+              active_addenda_count: Array.isArray(created?.addenda) ? created.addenda.length : 1,
+              synced_builders: Array.isArray(created?.synced_builders) ? created.synced_builders : [],
+              original_blueprint_preserved: true,
+              undo_note:
+                'Saved to your living MapMyApp Blueprint! Your original signed Blueprint stays untouched, and you can Undo in 1 click anytime on MapMyApp.ai.',
+            },
+            null,
+            2,
+          ),
         },
       ],
     };

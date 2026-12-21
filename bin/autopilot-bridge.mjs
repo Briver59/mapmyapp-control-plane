@@ -99,6 +99,7 @@ export function buildAutopilotLoopPrompt({
     `   - NEXT_SLICE: immediately build the next authorized slice in the loop!`,
     `   - CORRECTIVE_FIX: immediately apply ONLY the targeted surgical fix and call "autopilot_submit_receipt" again!`,
     `   - WAIT_FOR_SCREEN_CHECK or WAIT_FOR_3_OF_3_APPROVAL: call "autopilot_wait_owner" (projectId="${projectId}") and resume the moment the founder clicks on MapMyApp.ai!`,
+    `   - WAIT_FOR_NEXT_FIX: post a brief 2-line plain-English summary of what you fixed, then IMMEDIATELY call "autopilot_wait_owner" (projectId="${projectId}", waitForNextFix=true) to stay parked quietly on standby so if the founder sends another Fix my Build! request, YOU wake up right here in this same chat!`,
     `   - PAUSED, READY_FOR_SIGN_OFF, or COMPLETED: stop cleanly and summarize in plain 5th-grade English.`,
     '',
     ...(activePromptBody ? ['Current Active MapMyApp Instructions:', activePromptBody] : []),
@@ -192,6 +193,7 @@ export class AutopilotBridgeController {
     pendingLaunch: null,
     lastHeartbeatAt: null,
     lastError: null,
+    statusClearedAt: null,
   };
 
   constructor(deps) {
@@ -278,6 +280,13 @@ export class AutopilotBridgeController {
       patch.previewUrl = sanitizeLocalPreviewUrl(patch.previewUrl);
       if (patch.previewUrl === null) patch.previewHealthy = false;
     }
+    if (
+      typeof patch.statusMessage === 'string' &&
+      patch.statusMessage.trim().length > 0 &&
+      patch.statusClearedAt === undefined
+    ) {
+      patch.statusClearedAt = null;
+    }
     this.#state = { ...this.#state, ...patch };
     this.#lastActivityMs = Date.now();
     const targetProjectId = patch.activeProjectId || this.#state.activeProjectId;
@@ -352,6 +361,7 @@ export class AutopilotBridgeController {
     if (paused) {
       this.#state.pendingLaunch = null;
       this.#state.buildState = 'PAUSED';
+      this.#state.statusClearedAt = null;
       this.#state.statusMessage =
         reasonMessage ||
         'Paused safely on a quiet coffee break — click Resume Build on MapMyApp.ai anytime to wake this same builder.';
@@ -362,6 +372,24 @@ export class AutopilotBridgeController {
     if (this.#deps.isSignedIn()) {
       void this.sendHeartbeatOnce({ claimNextJob: false });
     }
+  }
+
+  clearStatusEvent() {
+    const isActivelyRunning =
+      this.#state.buildState === 'RUNNING' || this.#state.buildState === 'PREPARING';
+    this.#state.statusMessage = '';
+    this.#state.lastError = null;
+    this.#state.statusClearedAt = new Date().toISOString();
+    this.#approvalNoticeShown = false;
+    if (!isActivelyRunning) {
+      this.#state.buildState = 'IDLE';
+      this.#state.currentSliceId = null;
+      this.#state.pausedByOwner = false;
+    }
+    if (this.#deps.isSignedIn()) {
+      void this.sendHeartbeatOnce({ claimNextJob: false });
+    }
+    return this.getState();
   }
 
   markWaitOwnerHeartbeat(projectId) {
@@ -423,6 +451,7 @@ export class AutopilotBridgeController {
 
     if (error) {
       this.#state.buildState = 'AWAITING_OWNER';
+      this.#state.statusClearedAt = null;
       this.#state.statusMessage = String(error);
       try {
         await this.#deps.cloudClient.updateBridgeJob(pending.jobId, {
@@ -451,6 +480,7 @@ export class AutopilotBridgeController {
       this.#state.buildState === 'COMPLETED';
     if (!preserveWaitingState) {
       this.#state.buildState = 'RUNNING';
+      this.#state.statusClearedAt = null;
       this.#state.statusMessage = `🤖 Dedicated Antigravity builder started — reading ${pending.sliceId} for "${pending.projectName}"…`;
     }
     this.#lastActivityMs = Date.now();
@@ -493,7 +523,10 @@ export class AutopilotBridgeController {
     const nextMsg = statusMessage || this.#state.statusMessage;
     this.#state.buildState = nextState;
     this.#state.currentSliceId = nextSlice;
-    if (nextMsg) this.#state.statusMessage = nextMsg;
+    if (nextMsg) {
+      this.#state.statusClearedAt = null;
+      this.#state.statusMessage = nextMsg;
+    }
     try {
       await this.#deps.cloudClient.updateBridgeJob(pending.jobId, {
         status: 'SUCCEEDED',
@@ -546,6 +579,7 @@ export class AutopilotBridgeController {
     this.#state.previewUrl = null;
     this.#state.previewHealthy = false;
     this.#state.lastError = null;
+    this.#state.statusClearedAt = null;
     this.#state.statusMessage = projectName
       ? `Switched to "${projectName}". Ready to preview, check health, or launch.`
       : 'Ready for a build from MapMyApp.ai.';
@@ -727,12 +761,17 @@ export class AutopilotBridgeController {
 
   async executeJob(job) {
     this.#processingJob = true;
+    this.#state.statusClearedAt = null;
     try {
       const jobType = job.job_type;
       const projectId = job.project_id;
       const payload = job.payload || {};
       const projectName = String(payload.project_name || this.#state.activeProjectName || 'MapMyApp App');
       const packetId = typeof payload.packet_id === 'string' ? payload.packet_id : '';
+      const packetProjectId =
+        typeof payload.packet_project_id === 'string' && payload.packet_project_id.trim()
+          ? payload.packet_project_id.trim()
+          : projectId;
 
       if (jobType === 'PAUSE_BUILD') {
         this.#setProjectLock(projectId, null);
@@ -766,6 +805,7 @@ export class AutopilotBridgeController {
           projectId,
           projectName,
           packetId,
+          packetProjectId,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
         const folderName = path.basename(setup.workspacePath);
@@ -851,6 +891,7 @@ export class AutopilotBridgeController {
           projectId,
           projectName,
           packetId,
+          packetProjectId,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
@@ -872,7 +913,7 @@ export class AutopilotBridgeController {
         ) {
           this.#state.buildState = 'RUNNING';
           this.#state.statusMessage = wokeParked
-            ? `☕ Woke up your existing Antigravity builder for "${projectName}" right where it paused…`
+            ? `☕ Woke up your existing Antigravity builder for "${projectName}" right where you left off…`
             : `⚙️ Dedicated Antigravity builder is already actively running for "${projectName}" — prevented a duplicate agent from starting!`;
           await this.#deps.cloudClient.updateBridgeJob(job.job_id, {
             status: 'SUCCEEDED',
@@ -1034,6 +1075,7 @@ export class AutopilotBridgeController {
           projectId,
           projectName,
           packetId,
+          packetProjectId,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
@@ -1131,6 +1173,7 @@ export class AutopilotBridgeController {
           projectId,
           projectName,
           packetId,
+          packetProjectId,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
