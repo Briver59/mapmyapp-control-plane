@@ -753,7 +753,8 @@ export async function inspectWorkspaceCloudStatus({
     }
   }
 
-  // Check if Cloud Run service is already live
+  // Check if Cloud Run service is already live (with all-region list fallback & transient-failure preservation)
+  let resolvedRegion = region;
   const svcRes = await runCmd(
     'gcloud',
     [
@@ -762,14 +763,60 @@ export async function inspectWorkspaceCloudStatus({
       'describe',
       serviceName,
       `--project=${gcpProjectId}`,
-      `--region=${region}`,
+      `--region=${resolvedRegion}`,
       '--format=value(status.url)',
       '--quiet',
     ],
     workspacePath,
-    12_000,
+    20_000,
   );
-  const serviceUrl = svcRes.ok ? sanitizeCloudRunHttpsUrl(svcRes.stdout.trim()) : null;
+  let serviceUrl = svcRes.ok ? sanitizeCloudRunHttpsUrl(svcRes.stdout.trim()) : null;
+
+  if (!serviceUrl) {
+    const listRes = await runCmd(
+      'gcloud',
+      [
+        'run',
+        'services',
+        'list',
+        `--project=${gcpProjectId}`,
+        '--limit=10',
+        '--format=json(metadata.name,metadata.labels,status.url)',
+        '--quiet',
+      ],
+      workspacePath,
+      20_000,
+    );
+    if (listRes.ok && listRes.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(listRes.stdout);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const match =
+            parsed.find((s) => String(s?.metadata?.name || '').toLowerCase() === serviceName.toLowerCase()) ||
+            (parsed.length === 1 ? parsed[0] : null);
+          const discoveredUrl = sanitizeCloudRunHttpsUrl(match?.status?.url);
+          if (discoveredUrl) {
+            serviceUrl = discoveredUrl;
+            const discoveredRegion = String(match?.metadata?.labels?.['cloud.googleapis.com/location'] || '').trim();
+            if (discoveredRegion) resolvedRegion = discoveredRegion;
+          }
+        }
+      } catch {
+        // Ignore non-JSON output
+      }
+    }
+  }
+
+  // If both probes failed transiently (timeout/network), preserve previously known LIVE url for this exact project
+  if (
+    !serviceUrl &&
+    !svcRes.ok &&
+    previousStatus?.live_url &&
+    previousStatus.project_id === projectId &&
+    previousStatus.gcp_project_id === gcpProjectId
+  ) {
+    serviceUrl = sanitizeCloudRunHttpsUrl(previousStatus.live_url);
+  }
 
   if (serviceUrl) {
     // Also read ONLY the configured env var NAMES (never secret values!) from the live
@@ -785,12 +832,12 @@ export async function inspectWorkspaceCloudStatus({
           'describe',
           serviceName,
           `--project=${gcpProjectId}`,
-          `--region=${region}`,
+          `--region=${resolvedRegion}`,
           '--format=value(spec.template.spec.containers[0].env[].name)',
           '--quiet',
         ],
         workspacePath,
-        10_000,
+        12_000,
       );
       if (envNamesRes.ok && envNamesRes.stdout.trim()) {
         const liveNames = envNamesRes.stdout
@@ -812,7 +859,7 @@ export async function inspectWorkspaceCloudStatus({
       gcp_authenticated: true,
       gcp_account_masked: maskEmail(signedInAccount),
       gcp_project_id: gcpProjectId,
-      gcp_region: region,
+      gcp_region: resolvedRegion,
       gcp_projects: gcpProjects,
       gcp_billing_enabled: gcpBillingEnabled,
       gcp_missing_apis: gcpMissingApis,
@@ -977,7 +1024,10 @@ export async function executeGuardedCloudRunAction({
     ...(serviceChecks && typeof serviceChecks === 'object' ? serviceChecks : {}),
   };
   const report = async (status) => {
-    const mergedKeys = Object.keys(sanitizedEnvVars);
+    const existingKeys = Array.isArray(status?.configured_env_keys)
+      ? status.configured_env_keys
+      : [];
+    const mergedKeys = [...new Set([...existingKeys, ...Object.keys(sanitizedEnvVars)])];
     const mergedChecks = {
       ...(status?.service_checks && typeof status.service_checks === 'object'
         ? status.service_checks
@@ -1733,11 +1783,16 @@ export async function executeGuardedCloudRunAction({
           existingEnvVars: sanitizedEnvVars,
         });
     if (isExistingLiveUpdate) {
-      // On live updates with new RAM keys, merge them with --update-env-vars so untouched
-      // live keys (like DATABASE_URL or VAULT_MASTER_KEY) are NEVER wiped!
+      // On live updates with new RAM keys, use gcloud custom delimiter ^@^ so values containing
+      // commas never split, and quote safely on Windows cmd.exe so Neon '&' query params never break!
       const kvPairs = Object.entries(deployEnvVars).map(([k, v]) => `${k}=${v}`);
       if (kvPairs.length > 0) {
-        deployArgs.push(`--update-env-vars=${kvPairs.join(',')}`);
+        const joined = `^@^${kvPairs.join('@')}`;
+        deployArgs.push(
+          process.platform === 'win32'
+            ? `--update-env-vars="${joined.replaceAll('"', '\\"')}"`
+            : `--update-env-vars=${joined}`,
+        );
       }
     } else {
       envVarsFile = writeEphemeralEnvVarsFile(deployEnvVars);
@@ -1749,7 +1804,7 @@ export async function executeGuardedCloudRunAction({
 
   let deployRes;
   try {
-    deployRes = await runCmd('gcloud', deployArgs, workspacePath, 240_000);
+    deployRes = await runCmd('gcloud', deployArgs, workspacePath, 480_000);
   } finally {
     if (envVarsFile) {
       try {
@@ -1760,6 +1815,42 @@ export async function executeGuardedCloudRunAction({
     }
   }
   if (!deployRes.ok) {
+    // If gcloud timed out locally while Cloud Build finished deploying remotely, check live service first
+    const postTimeoutCheck = await runCmd(
+      'gcloud',
+      [
+        'run',
+        'services',
+        'describe',
+        current.service_name,
+        `--project=${current.gcp_project_id}`,
+        `--region=${current.gcp_region}`,
+        '--format=value(status.url)',
+        '--quiet',
+      ],
+      workspacePath,
+      15_000,
+    );
+    const recoveredUrl = postTimeoutCheck.ok
+      ? sanitizeCloudRunHttpsUrl(postTimeoutCheck.stdout.trim())
+      : null;
+    if (recoveredUrl && /timed out/i.test(`${deployRes.stderr}\n${deployRes.stdout}`)) {
+      return {
+        status: await report({
+          ...current,
+          state: 'LIVE',
+          live_url: recoveredUrl,
+          live_healthy: true,
+          preflight_passed: true,
+          deploy_fix_attempt: 0,
+          deploy_summary: null,
+          last_deployed_at: new Date().toISOString(),
+          message: `🚀 "${projectName}" is LIVE on Google Cloud Run! Scan the QR code to test it on your phone.`,
+        }),
+        fixAttempts: 0,
+        triggeredAgent: false,
+      };
+    }
     const scrubbedLog = scrubSecretsFromLog(`${deployRes.stderr}\n${deployRes.stdout}`).trim();
     const disabledApis = detectDisabledCloudApis(scrubbedLog, current.gcp_project_id);
     if (disabledApis.length > 0) {
@@ -1829,8 +1920,8 @@ export async function executeGuardedCloudRunAction({
     return { status, fixAttempts: nextAttempt, triggeredAgent: true };
   }
 
-  // Retrieve canonical live URL
-  const urlMatch = /https:\/\/[a-z0-9.-]+\.(?:run\.app|cloud\.run)\S*/i.exec(
+  // Retrieve canonical live URL (strict hostname boundary so trailing punctuation never breaks parsing)
+  const urlMatch = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:run\.app|cloud\.run)\b/i.exec(
     `${deployRes.stdout}\n${deployRes.stderr}`,
   );
   let liveUrl = urlMatch ? sanitizeCloudRunHttpsUrl(urlMatch[0]) : null;

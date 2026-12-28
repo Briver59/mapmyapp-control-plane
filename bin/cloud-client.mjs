@@ -3,14 +3,25 @@ import http from 'node:http';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-function extractCookiePair(setCookieHeader) {
+function extractCookiePair(setCookieHeader, currentPair = null) {
   if (!setCookieHeader) return null;
-  const raw = Array.isArray(setCookieHeader)
-    ? String(setCookieHeader[0] || '')
-    : String(setCookieHeader);
-  if (!raw) return null;
-  const first = raw.split(';', 1)[0]?.trim() || '';
-  return first.includes('=') ? first : null;
+  const list = Array.isArray(setCookieHeader)
+    ? setCookieHeader.map((item) => String(item || ''))
+    : [String(setCookieHeader)];
+  const pairs = list
+    .map((raw) => raw.split(';', 1)[0]?.trim() || '')
+    .filter((pair) => pair.includes('='));
+  if (pairs.length === 0) return null;
+  const existingName =
+    typeof currentPair === 'string' && currentPair.includes('=')
+      ? currentPair.split('=', 1)[0].trim().toLowerCase()
+      : null;
+  if (existingName) {
+    const exact = pairs.find((p) => p.split('=', 1)[0].trim().toLowerCase() === existingName);
+    if (exact) return exact;
+  }
+  const sessionMatch = pairs.find((p) => /(?:mma|session|sid)/i.test(p.split('=', 1)[0]));
+  return sessionMatch || pairs[0];
 }
 
 function escapeHtml(text) {
@@ -28,6 +39,8 @@ export class MapMyAppCloudClient {
   #account = null;
   #pendingLogin = null;
   #refreshPromise = null;
+  #listProjectsPromise = null;
+  #lastProjectsCache = { atMs: 0, items: [] };
   #onSessionUpdated = null;
   #onSessionExpired = null;
 
@@ -149,7 +162,7 @@ export class MapMyAppCloudClient {
       typeof res.headers.getSetCookie === 'function'
         ? res.headers.getSetCookie()
         : res.headers.get('set-cookie');
-    const rotatedCookie = extractCookiePair(setCookie);
+    const rotatedCookie = extractCookiePair(setCookie, this.#cookiePair);
     if (rotatedCookie) {
       this.#cookiePair = rotatedCookie;
       this.#notifySessionUpdated();
@@ -255,13 +268,18 @@ export class MapMyAppCloudClient {
           this.#notifySessionExpired('REFRESH_401');
           return false;
         }
-        if (!res.ok) return false;
+        if (!res.ok) {
+          if (throwOnNetworkError && (res.status === 429 || res.status >= 500)) {
+            throw new Error(`Transient MapMyApp refresh status (${res.status})`);
+          }
+          return false;
+        }
 
         const setCookie =
           typeof res.headers.getSetCookie === 'function'
             ? res.headers.getSetCookie()
             : res.headers.get('set-cookie');
-        const rotated = extractCookiePair(setCookie);
+        const rotated = extractCookiePair(setCookie, this.#cookiePair);
         if (rotated) this.#cookiePair = rotated;
         const body = await res.json().catch(() => ({}));
         if (body?.authenticated === false) {
@@ -403,60 +421,119 @@ export class MapMyAppCloudClient {
     if (!this.#pendingLogin) {
       throw new Error('Click Sign In with MapMyApp first.');
     }
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(
         () => reject(new Error('Still waiting for browser sign-in. Click Connect in your browser, then click Refresh.')),
         waitMs,
-      ),
-    );
-    return await Promise.race([this.#pendingLogin.completionPromise, timeoutPromise]);
+      );
+    });
+    try {
+      return await Promise.race([this.#pendingLogin.completionPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
-  async listProjects() {
-    const { json } = await this.#request('GET', '/api/projects');
-    const raw = Array.isArray(json?.projects) ? json.projects : [];
-    const results = [];
-    for (const p of raw) {
-      const id = String(p.project_id || p.id || '');
-      if (!id) continue;
-      const packetProjectId =
-        typeof p.source_blueprint_project_id === 'string' && p.source_blueprint_project_id.trim()
-          ? p.source_blueprint_project_id.trim()
-          : id;
-      let latestPacketId = null;
-      let hasBuildPack = false;
-      try {
-        const rev = await this.#request(
-          'GET',
-          `/api/projects/${encodeURIComponent(packetProjectId)}/governed-packets/latest/review`,
-          { timeoutMs: 10_000 },
-        );
-        const pid = rev.json?.review?.packet_id || rev.json?.review?.packet?.packet_id || null;
-        if (typeof pid === 'string' && pid.trim()) {
-          latestPacketId = pid.trim();
-          hasBuildPack = true;
-        }
-      } catch {
-        // Project does not have a generated Build Pack yet
-      }
-      results.push({
-        projectId: id,
-        packetProjectId,
-        name: String(p.name || p.project_name || 'Untitled Project'),
-        status: String(p.lifecycle_state || p.status || 'ACTIVE'),
-        hasBuildPack,
-        latestPacketId,
-      });
+  async listProjects({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this.#lastProjectsCache.items.length > 0 && now - this.#lastProjectsCache.atMs < 30_000) {
+      return this.#lastProjectsCache.items;
     }
-    return results;
+    if (this.#listProjectsPromise) {
+      return await this.#listProjectsPromise;
+    }
+
+    const run = async () => {
+      const { json } = await this.#request('GET', '/api/projects', { timeoutMs: 12_000 });
+      const raw = Array.isArray(json?.projects) ? json.projects : [];
+      const results = new Array(raw.length);
+      let nextIndex = 0;
+      // Keep max concurrent probes <= 2 (sequential guided -> doc-import fallback per worker)
+      // so we stay safely under AWS Lambda starter concurrency limits!
+      const concurrency = Math.min(2, Math.max(1, raw.length));
+
+      const worker = async () => {
+        while (nextIndex < raw.length) {
+          const current = nextIndex;
+          nextIndex += 1;
+          const p = raw[current];
+          const id = String(p?.project_id || p?.id || '');
+          if (!id) continue;
+          const packetProjectId =
+            typeof p.source_blueprint_project_id === 'string' && p.source_blueprint_project_id.trim()
+              ? p.source_blueprint_project_id.trim()
+              : id;
+          let latestPacketId = null;
+          let hasBuildPack = false;
+
+          try {
+            const guidedRes = await this.#request(
+              'GET',
+              `/api/projects/${encodeURIComponent(packetProjectId)}/governed-packets/latest/review`,
+              { timeoutMs: 10_000 },
+            );
+            const pid =
+              guidedRes.json?.review?.packet_id ||
+              guidedRes.json?.review?.packet?.packet_id ||
+              null;
+            if (typeof pid === 'string' && pid.trim()) {
+              latestPacketId = pid.trim();
+              hasBuildPack = true;
+            }
+          } catch {
+            // Not a Guided Interview Build Pack — check Import PRD / Docs below
+          }
+
+          if (!latestPacketId) {
+            try {
+              const docRes = await this.#request(
+                'GET',
+                `/api/projects/${encodeURIComponent(id)}/doc-import`,
+                { timeoutMs: 10_000 },
+              );
+              if (docRes.json?.blueprint?.status === 'APPROVED') {
+                const cleanId = id.replaceAll('-', '').slice(0, 16).toUpperCase();
+                latestPacketId = `DOC-PKT-${cleanId}`;
+                hasBuildPack = true;
+              }
+            } catch {
+              // Project does not have an approved Import PRD / Docs Blueprint yet
+            }
+          }
+
+          results[current] = {
+            projectId: id,
+            packetProjectId,
+            name: String(p.name || p.project_name || 'Untitled Project'),
+            status: String(p.lifecycle_state || p.status || 'ACTIVE'),
+            hasBuildPack,
+            latestPacketId,
+          };
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      const filtered = results.filter(Boolean);
+      this.#lastProjectsCache = { atMs: Date.now(), items: filtered };
+      return filtered;
+    };
+
+    this.#listProjectsPromise = run().finally(() => {
+      this.#listProjectsPromise = null;
+    });
+    return await this.#listProjectsPromise;
   }
 
   async downloadAntigravityBuildPack(projectId, packetId) {
-    const res = await this.#request(
-      'GET',
-      `/api/projects/${encodeURIComponent(projectId)}/governed-packets/${encodeURIComponent(packetId)}/slice-delivery/antigravity-download`,
-      { expectBinary: true, timeoutMs: 30_000 },
-    );
+    const isDocImportPack = String(packetId || '').toUpperCase().startsWith('DOC-PKT-');
+    const routePath = isDocImportPack
+      ? `/api/projects/${encodeURIComponent(projectId)}/doc-import/build-pack.zip?builder=antigravity`
+      : `/api/projects/${encodeURIComponent(projectId)}/governed-packets/${encodeURIComponent(packetId)}/slice-delivery/antigravity-download`;
+    const res = await this.#request('GET', routePath, {
+      expectBinary: true,
+      timeoutMs: 30_000,
+    });
     if (!res.buffer || res.buffer.length === 0) {
       throw new Error('Downloaded Build Pack was empty.');
     }
@@ -640,6 +717,19 @@ export class MapMyAppCloudClient {
       },
     );
     return json ?? null;
+  }
+
+  async createPersonalMcpToken(label = 'Antigravity Desktop (1-Click)', builder = 'antigravity') {
+    const { json } = await this.#request('POST', '/api/mcp-admin/personal-tokens', {
+      body: {
+        builder: String(builder || 'antigravity'),
+        label: String(label || 'Antigravity Desktop (1-Click)').slice(0, 60),
+      },
+    });
+    if (!json || typeof json.access_token !== 'string' || !json.access_token.startsWith('mma_pat_')) {
+      throw new Error('MapMyApp did not return a Cloud MCP token. Please try again.');
+    }
+    return json;
   }
 
   async signOut() {

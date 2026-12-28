@@ -2,7 +2,7 @@
   "mcpServers": {
     "studio": {
       "command": "node",
-      "args": ["--use-system-ca", "${PLUGIN_ROOT}/bin/server.mjs", "--data_dir=${PLUGIN_DATA}"]
+      "args": ["${PLUGIN_ROOT}/bin/launcher.mjs", "--data_dir=${PLUGIN_DATA}"]
     }
   }
 }

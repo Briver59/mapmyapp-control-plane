@@ -101,8 +101,9 @@ export function createOsSessionVault({
   const encPath = dataDir ? path.join(dataDir, 'session.dpapi.enc') : null;
   const expectedOrigin = normalizeOriginKey(baseUrl);
   const macAccountKey = `session:${expectedOrigin || 'default'}`;
+  let saveQueue = Promise.resolve(true);
 
-  async function save(session) {
+  async function saveInternal(session) {
     const valid = validateSessionRecord(
       { ...session, baseUrl: expectedOrigin || session?.baseUrl || '' },
       expectedOrigin,
@@ -124,16 +125,21 @@ export function createOsSessionVault({
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psScript],
         payloadB64,
-        10_000,
+        15_000,
       );
       if (!res.ok || !res.stdout) return false;
+      const tmpPath = `${encPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
       try {
         fs.mkdirSync(path.dirname(encPath), { recursive: true });
-        const tmpPath = `${encPath}.tmp`;
         fs.writeFileSync(tmpPath, res.stdout.trim(), { encoding: 'utf8', mode: 0o600 });
         fs.renameSync(tmpPath, encPath);
         return true;
       } catch {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // Ignore temp cleanup
+        }
         return false;
       }
     }
@@ -142,11 +148,16 @@ export function createOsSessionVault({
       // Pass command via stdin to `security -i` so the token never appears in `ps` argv!
       const safeAccount = macAccountKey.replace(/[^a-zA-Z0-9:._/-]/g, '_');
       const cmdLine = `add-generic-password -U -s "${MAC_KEYCHAIN_SERVICE}" -a "${safeAccount}" -w "${payloadB64}"\n`;
-      const res = await runProc('security', ['-i'], cmdLine, 10_000);
+      const res = await runProc('security', ['-i'], cmdLine, 12_000);
       return Boolean(res.ok);
     }
 
     return false;
+  }
+
+  function save(session) {
+    saveQueue = saveQueue.catch(() => false).then(() => saveInternal(session));
+    return saveQueue;
   }
 
   async function load() {
@@ -168,12 +179,20 @@ export function createOsSessionVault({
         '$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $entropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
         '[Console]::Out.Write([Convert]::ToBase64String($plain))',
       ].join('; ');
-      const res = await runProc(
+      let res = await runProc(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', psScript],
         cipherB64,
-        10_000,
+        15_000,
       );
+      if (!res.ok || !res.stdout) {
+        res = await runProc(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', psScript],
+          cipherB64,
+          15_000,
+        );
+      }
       if (!res.ok || !res.stdout) return null;
       try {
         const jsonText = Buffer.from(res.stdout.trim(), 'base64').toString('utf8');

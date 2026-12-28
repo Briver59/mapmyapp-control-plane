@@ -13,7 +13,9 @@ The **MapMyApp Control Plane** plugin connects [MapMyApp.ai](https://mapmyapp.ai
 - **One-Click Local Preview:** Wake up, open, or stop your live local app preview right from the side pane so you can tap through real screens as they're built.
 - **Launch Doctor & Collapsible Pre-Flight Checks:** Run a plain-English health check anytime (connection status, preview health, secret scan, Cloud Run readiness, and 1-click Undo to any earlier working Git Save-Game).
 - **Private Local Launch Keys Vault:** Keep database URLs and API keys strictly in local temporary memory on your computer — never written into project code and never uploaded to MapMyApp's servers.
-- **1-Click Google Cloud Home & Launch Prep:** Automatically creates a dedicated 1-to-1 Google Cloud project for each app and guides you calmly through launching on Google Cloud Run.
+- **1-Click Cloud MCP Auto-Connect:** Automatically configures and verifies `mapmyapp-cloud` (`https://beta.mapmyapp.ai/api/mcp`) inside Antigravity without touching your other MCP servers — zero manual JSON editing or token pasting.
+- **PRD & Doc-Import Build Packs:** Supports both Guided Interview Blueprints and imported PRD/Doc Build Packs (`DOC-PKT-*`), automatically linking apps you already built locally.
+- **1-Click Google Cloud Home & Launch Prep:** Automatically creates a dedicated 1-to-1 Google Cloud project for each app, retries live URL reporting with multi-region fallback, and guides you calmly through launching on Google Cloud Run.
 
 ---
 
@@ -41,7 +43,17 @@ See a complete, unedited 30-slice build walkthrough (368 requirements, 56/56 pas
 
 ---
 
+## Release Highlights (v1.0.3)
+
+- **Cross-Node Compatibility (`bin/launcher.mjs`):** Runs cleanly on Node.js 20, 22, 24, and 25+ by gating `--use-system-ca` to Node `>= 22.15.0` and removing unused `node:sqlite` startup imports.
+- **1-Click Cloud MCP Auto-Connect:** Safely merges and verifies `mapmyapp-cloud` in `~/.gemini/config/mcp_config.json` without disturbing existing MCP servers, backed by a 1-click **Auto-Connect Cloud MCP** button and status pill.
+- **DOC-PKT & Local Workspace Linking:** Adds full `DOC-PKT-*` Build Pack download/import support and auto-links already-built local project folders.
+- **Hardened Cloud Run Launch & Sync:** Adds 3× live URL update retries, all-region Cloud Run fallback, Windows-safe env var quoting, serialized OS session vault writes, and capped 2-worker request throttling to eliminate API spikes.
+- **Security & Privacy:** All tokens remain scoped strictly in local memory or OS-encrypted vault storage with zero hardcoded credentials.
+
+---
+
 ## Requirements & Support
 
-- **Requirements:** Google Antigravity + Node.js (`>= 22.5.0`) + a [MapMyApp.ai](https://mapmyapp.ai) account. *(Optional: `git` for local Save-Games and `gcloud` CLI for Google Cloud Run launch.)*
+- **Requirements:** Google Antigravity + Node.js (`>= 20.0.0`; automatically enables `--use-system-ca` on Node `>= 22.15.0` via `bin/launcher.mjs`) + a [MapMyApp.ai](https://mapmyapp.ai) account. *(Optional: `git` for local Save-Games and `gcloud` CLI for Google Cloud Run launch.)*
 - **Support:** [support@mapmyapp.ai](mailto:support@mapmyapp.ai) · [https://mapmyapp.ai](https://mapmyapp.ai)
