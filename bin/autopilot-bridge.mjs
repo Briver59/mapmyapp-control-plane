@@ -575,9 +575,13 @@ export class AutopilotBridgeController {
     this.#state.activeProjectId = projectId || null;
     this.#state.activeProjectName = projectName || null;
     this.#state.activeWorkspacePath = workspacePath || null;
+    this.#state.activeConversationId = null;
+    this.#state.buildState = 'IDLE';
     this.#state.currentSliceId = null;
     this.#state.previewUrl = null;
     this.#state.previewHealthy = false;
+    this.#state.githubStatus = null;
+    this.#state.cloudStatus = null;
     this.#state.lastError = null;
     this.#state.statusClearedAt = null;
     this.#state.statusMessage = projectName
@@ -599,15 +603,15 @@ export class AutopilotBridgeController {
   }
 
   async refreshGithubStatus({ force = false } = {}) {
-    if (!this.#state.activeWorkspacePath) return null;
+    const pid = this.#state.activeProjectId;
+    if (!this.#state.activeWorkspacePath || !pid) return null;
     const now = Date.now();
-    if (!force && now - this.#lastGithubProbeMs < 18_000) {
+    if (!force && now - this.#lastGithubProbeMs < 60_000) {
       return this.#state.githubStatus;
     }
     this.#lastGithubProbeMs = now;
     try {
-      const pid = this.#state.activeProjectId;
-      const attempts = pid ? this.#ciFixAttemptsByProject.get(pid) || 0 : 0;
+      const attempts = this.#ciFixAttemptsByProject.get(pid) || 0;
       const status = await inspectWorkspaceGithubStatus({
         workspacePath: this.#state.activeWorkspacePath,
         projectId: pid,
@@ -622,15 +626,16 @@ export class AutopilotBridgeController {
   }
 
   async refreshCloudStatus({ force = false } = {}) {
-    if (!this.#state.activeWorkspacePath) return null;
+    const pid = this.#state.activeProjectId;
+    if (!this.#state.activeWorkspacePath || !pid) return null;
     const now = Date.now();
-    if (!force && now - this.#lastCloudProbeMs < 45_000) {
+    // Avoid spawning 8-10 gcloud subprocesses every 45s in the background; probe on demand or every 5 min
+    if (!force && now - this.#lastCloudProbeMs < 300_000) {
       return this.#state.cloudStatus;
     }
     this.#lastCloudProbeMs = now;
     try {
-      const pid = this.#state.activeProjectId;
-      const attempts = pid ? this.#deployFixAttemptsByProject.get(pid) || 0 : 0;
+      const attempts = this.#deployFixAttemptsByProject.get(pid) || 0;
       const status = await inspectWorkspaceCloudStatus({
         workspacePath: this.#state.activeWorkspacePath,
         projectId: pid,
@@ -677,11 +682,20 @@ export class AutopilotBridgeController {
   async sendHeartbeatOnce({ claimNextJob = true } = {}) {
     if (!this.#deps.isSignedIn()) return null;
     try {
+      const activePid = this.#state.activeProjectId;
+      const safeGithub =
+        activePid && this.#state.githubStatus?.project_id === activePid
+          ? this.#state.githubStatus
+          : null;
+      const safeCloud =
+        activePid && this.#state.cloudStatus?.project_id === activePid
+          ? this.#state.cloudStatus
+          : null;
       const res = await this.#deps.cloudClient.sendBridgeHeartbeat({
         client_instance_id: this.#clientInstanceId,
         client_label: 'Google Antigravity',
-        plugin_version: '1.0.0',
-        active_project_id: this.#state.activeProjectId,
+        plugin_version: '1.0.2',
+        active_project_id: activePid,
         active_project_name: this.#state.activeProjectName,
         active_workspace_path: this.#state.activeWorkspacePath,
         active_conversation_id: this.#state.activeConversationId,
@@ -690,8 +704,8 @@ export class AutopilotBridgeController {
         status_message: this.#state.statusMessage,
         preview_url: this.#state.previewUrl,
         preview_healthy: this.#state.previewHealthy,
-        github_status: this.#state.githubStatus,
-        cloud_status: this.#state.cloudStatus,
+        github_status: safeGithub,
+        cloud_status: safeCloud,
         claim_next_job: claimNextJob && !this.#processingJob,
       });
       this.#state.connected = true;
@@ -743,7 +757,7 @@ export class AutopilotBridgeController {
           await this.#deps.cloudClient.refreshSessionKeepAlive().catch(() => false);
         }
       }
-      if (!this.#processingJob && this.#state.activeWorkspacePath) {
+      if (!this.#processingJob && this.#state.activeWorkspacePath && this.#state.activeProjectId) {
         await this.refreshGithubStatus({ force: false });
         await this.refreshCloudStatus({ force: false });
       }
@@ -806,6 +820,7 @@ export class AutopilotBridgeController {
           projectName,
           packetId,
           packetProjectId,
+          ensureAuditSession: false,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
         const folderName = path.basename(setup.workspacePath);
@@ -892,6 +907,7 @@ export class AutopilotBridgeController {
           projectName,
           packetId,
           packetProjectId,
+          ensureAuditSession: false,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
@@ -1076,6 +1092,7 @@ export class AutopilotBridgeController {
           projectName,
           packetId,
           packetProjectId,
+          ensureAuditSession: false,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
@@ -1174,6 +1191,7 @@ export class AutopilotBridgeController {
           projectName,
           packetId,
           packetProjectId,
+          ensureAuditSession: false,
         });
         this.#state.activeWorkspacePath = setup.workspacePath;
 
@@ -1368,8 +1386,17 @@ export class AutopilotBridgeController {
 
         this.#deployFixAttemptsByProject.set(projectId, outcome.fixAttempts);
         this.#state.cloudStatus = outcome.status;
+        // Prevent the next 6s tick from immediately firing a redundant gcloud probe that could overwrite LIVE status
+        this.#lastCloudProbeMs = Date.now();
+        if (typeof this.#deps.onCloudStatusSaved === 'function' && outcome.status) {
+          try {
+            this.#deps.onCloudStatusSaved(projectId, setup.workspacePath, outcome.status);
+          } catch {
+            // Non-fatal
+          }
+        }
         if (!outcome.triggeredAgent) {
-          await this.#deps.cloudClient.updateBridgeJob(job.job_id, {
+          const finalPayload = {
             status: 'SUCCEEDED',
             result: {
               action,
@@ -1381,7 +1408,16 @@ export class AutopilotBridgeController {
             status_message: outcome.status.message,
             active_workspace_path: setup.workspacePath,
             cloud_status: outcome.status,
-          });
+          };
+          for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+              await this.#deps.cloudClient.updateBridgeJob(job.job_id, finalPayload);
+              break;
+            } catch (updErr) {
+              if (attempt === 3) throw updErr;
+              await new Promise((r) => setTimeout(r, 1_500 * attempt));
+            }
+          }
         }
         return;
       }

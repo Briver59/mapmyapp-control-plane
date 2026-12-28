@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { InMemoryTokenVault, openDatabase } from '../dist/core.mjs';
+import { InMemoryTokenVault } from '../dist/core.mjs';
 import { MapMyAppCloudClient } from './cloud-client.mjs';
 import { createOsSessionVault } from './session-vault.mjs';
 import {
@@ -36,10 +36,8 @@ function parseDataDirArg() {
 
 const DATA_DIR = parseDataDirArg();
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const DB_PATH = path.join(DATA_DIR, 'control-plane.db');
 const STATE_JSON_PATH = path.join(DATA_DIR, 'studio-state.json');
 
-const db = openDatabase({ dbPath: DB_PATH });
 const tokenVault = new InMemoryTokenVault();
 const sessionVault = createOsSessionVault({ dataDir: DATA_DIR, baseUrl: MAPMYAPP_URL });
 const cloudClient = new MapMyAppCloudClient(MAPMYAPP_URL, {
@@ -56,6 +54,163 @@ let cachedFolderScanByPath = new Map();
 let cachedGitByPath = new Map();
 let cachedDownloadsScan = { atMs: 0, items: [] };
 let lastLoginError = null;
+let lastCloudMcpVerifiedAt = null;
+let autoWiredCloudMcpOnce = false;
+let cloudMcpConnectInFlight = null;
+
+const CLOUD_MCP_BEARER_RE = /^bearer\s+mma_(?:oauth|pat)_[A-Za-z0-9_-]{20,240}$/iu;
+
+function getAntigravityMcpConfigPath() {
+  return path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+}
+
+function inspectCloudMcpConfigStatus() {
+  const configPath = getAntigravityMcpConfigPath();
+  const expectedUrl = `${MAPMYAPP_URL}/api/mcp`;
+  try {
+    if (!fs.existsSync(configPath)) {
+      return {
+        configured: false,
+        endpointUrl: expectedUrl,
+        configPath,
+        hasValidTokenFormat: false,
+        lastVerifiedAt: lastCloudMcpVerifiedAt,
+      };
+    }
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const entry = parsed?.mcpServers?.['mapmyapp-cloud'];
+    const url = typeof entry?.serverUrl === 'string' ? entry.serverUrl.trim() : typeof entry?.url === 'string' ? entry.url.trim() : '';
+    const auth =
+      typeof entry?.headers?.Authorization === 'string'
+        ? entry.headers.Authorization.trim()
+        : typeof entry?.headers?.authorization === 'string'
+          ? entry.headers.authorization.trim()
+          : '';
+    const hasValidTokenFormat = CLOUD_MCP_BEARER_RE.test(auth);
+    const configured = url === expectedUrl && typeof entry?.serverUrl === 'string' && hasValidTokenFormat;
+    return {
+      configured,
+      endpointUrl: expectedUrl,
+      configPath,
+      hasValidTokenFormat,
+      lastVerifiedAt: lastCloudMcpVerifiedAt,
+    };
+  } catch {
+    return {
+      configured: false,
+      endpointUrl: expectedUrl,
+      configPath,
+      hasValidTokenFormat: false,
+      lastVerifiedAt: lastCloudMcpVerifiedAt,
+    };
+  }
+}
+
+async function connectCloudMcpOneClick({ forceNew = false } = {}) {
+  if (!cloudClient.isSignedIn()) {
+    throw new Error('Sign in to MapMyApp first before connecting Cloud MCP.');
+  }
+  if (!forceNew && inspectCloudMcpConfigStatus().configured) {
+    return {
+      connected: true,
+      alreadyConfigured: true,
+      endpointUrl: `${MAPMYAPP_URL}/api/mcp`,
+      message: 'Cloud MCP is already connected ✓ — zero setup needed!',
+    };
+  }
+  if (cloudMcpConnectInFlight) {
+    return await cloudMcpConnectInFlight;
+  }
+  cloudMcpConnectInFlight = (async () => {
+    const label = `Antigravity Desktop (${os.hostname().slice(0, 24)})`;
+    const created = await cloudClient.createPersonalMcpToken(label, 'antigravity');
+    const endpointUrl =
+      typeof created.mcp_endpoint_url === 'string' && created.mcp_endpoint_url.trim()
+        ? created.mcp_endpoint_url.trim()
+        : `${MAPMYAPP_URL}/api/mcp`;
+    const authHeader = `Bearer ${created.access_token}`;
+
+    // Verify the brand-new token live against /api/mcp before writing mcp_config.json!
+    const probe = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: authHeader,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'mapmyapp-control-plane-setup', version: '1.0.0' },
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!probe.ok) {
+      throw new Error(
+        `MapMyApp created the token, but the live MCP verification check returned HTTP ${probe.status}. Please try again.`,
+      );
+    }
+
+    // Safely merge into ~/.gemini/config/mcp_config.json without disturbing any other MCP servers!
+    const configPath = getAntigravityMcpConfigPath();
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    let doc = { mcpServers: {} };
+    if (fs.existsSync(configPath)) {
+      try {
+        const existing = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+          doc = existing;
+        }
+      } catch {
+        // Back up unreadable JSON before writing a clean config
+        const backupPath = `${configPath}.bak-${Date.now()}`;
+        try {
+          fs.copyFileSync(configPath, backupPath);
+        } catch {
+          // Non-fatal
+        }
+        doc = { mcpServers: {} };
+      }
+    }
+    if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) {
+      doc.mcpServers = {};
+    }
+    doc.mcpServers['mapmyapp-cloud'] = {
+      serverUrl: endpointUrl,
+      headers: {
+        Authorization: authHeader,
+      },
+    };
+    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(doc, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, configPath);
+    lastCloudMcpVerifiedAt = new Date().toISOString();
+
+    return {
+      connected: true,
+      alreadyConfigured: false,
+      endpointUrl,
+      clientName: created.client_name || label,
+      expiresInDays: created.expires_in_days || 90,
+      message:
+        'Cloud MCP connected and verified ✓! Click Restart on "mapmyapp-cloud" in Antigravity Plugins (or open a new chat) — zero JSON editing needed.',
+    };
+  })();
+  try {
+    return await cloudMcpConnectInFlight;
+  } finally {
+    cloudMcpConnectInFlight = null;
+  }
+}
 // Strictly RAM-only per-project launch keys vault (never written to disk, SQLite, Git, or MapMyApp cloud!)
 const launchEnvVaultByProject = new Map();
 const launchServiceChecksByProject = new Map();
@@ -201,34 +356,82 @@ function getProjectLaunchEnvKeyNames(projectId) {
   return Object.keys(getProjectLaunchEnvVars(projectId)).sort();
 }
 
-async function prepareCloudProjectWorkspace({ projectId, projectName, packetId, packetProjectId }) {
+function findExistingBuiltProjectFolder(projectName) {
+  const rawName = String(projectName || '').trim();
+  if (!rawName) return null;
+  const slug = rawName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42);
+  const compact = rawName.replace(/[^A-Za-z0-9_-]+/g, '');
+  const home = os.homedir();
+  const docRoots = [
+    path.join(home, 'Documents'),
+    path.join(home, 'OneDrive', 'Documents'),
+  ];
+  const candidates = [];
+  for (const docsDir of docRoots) {
+    if (compact) candidates.push(path.join(docsDir, compact));
+    candidates.push(path.join(docsDir, rawName));
+    if (slug) candidates.push(path.join(docsDir, 'MapMyApp_Apps', slug));
+  }
+
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
+      if (
+        fs.existsSync(path.join(dir, 'package.json')) ||
+        fs.existsSync(path.join(dir, 'Dockerfile'))
+      ) {
+        return dir;
+      }
+    } catch {
+      // Ignore inaccessible candidate folder
+    }
+  }
+  return null;
+}
+
+async function prepareCloudProjectWorkspace({
+  projectId,
+  projectName,
+  packetId,
+  packetProjectId,
+  ensureAuditSession = true,
+}) {
   const persisted = loadPersistedState();
   let existing = persisted.workspaces.find((w) => w.cloudProjectId === projectId);
   let resolvedPacketId = String(packetId || existing?.packetId || '').trim();
   let downloadProjectId = String(packetProjectId || projectId).trim();
 
   if (!existing || !fs.existsSync(existing.isolatedFolderPath)) {
-    if (!resolvedPacketId || downloadProjectId === projectId) {
+    if (!resolvedPacketId) {
       const projects = await cloudClient.listProjects();
       cachedCloudProjects = projects;
       const found = projects.find((p) => p.projectId === projectId);
-      if (!resolvedPacketId) resolvedPacketId = found?.latestPacketId || '';
+      if (found?.latestPacketId) resolvedPacketId = found.latestPacketId;
       if (found?.packetProjectId) downloadProjectId = found.packetProjectId;
     }
-    if (!resolvedPacketId) {
-      throw new Error(
-        'This project does not have an approved Build Pack yet. Finish approving your Blueprint on mapmyapp.ai first.',
+
+    // If the founder already built this app locally via Live Cloud MCP (e.g., ~/Documents/MyApp),
+    // link that real built folder directly instead of overwriting or unpacking an empty Build Pack ZIP!
+    const localBuiltFolder = findExistingBuiltProjectFolder(projectName);
+    if (localBuiltFolder) {
+      const normPath = path.resolve(localBuiltFolder).toLowerCase();
+      const byPath = persisted.workspaces.find(
+        (w) => w.isolatedFolderPath && path.resolve(w.isolatedFolderPath).toLowerCase() === normPath,
       );
-    }
-    const downloaded = await cloudClient.downloadAntigravityBuildPack(downloadProjectId, resolvedPacketId);
-    const tmpZip = path.join(os.tmpdir(), `mma-pack-${crypto.randomUUID()}.zip`);
-    try {
-      fs.writeFileSync(tmpZip, downloaded.buffer);
-      const { finalFolder } = await safelyImportBuildPackZip(tmpZip, projectName);
       if (existing) {
-        existing.isolatedFolderPath = finalFolder;
-        existing.packetId = resolvedPacketId;
+        existing.isolatedFolderPath = localBuiltFolder;
+        if (resolvedPacketId) existing.packetId = resolvedPacketId;
         existing.projectName = projectName;
+      } else if (byPath) {
+        byPath.cloudProjectId = projectId;
+        byPath.projectName = projectName;
+        byPath.linkedBlueprintTitle = projectName;
+        if (resolvedPacketId) byPath.packetId = resolvedPacketId;
+        existing = byPath;
       } else {
         const wsId = `ws-${crypto.randomUUID().slice(0, 8)}`;
         existing = {
@@ -236,28 +439,64 @@ async function prepareCloudProjectWorkspace({ projectId, projectName, packetId, 
           cloudProjectId: projectId,
           projectName,
           linkedBlueprintTitle: projectName,
-          isolatedFolderPath: finalFolder,
-          packetId: resolvedPacketId,
+          isolatedFolderPath: localBuiltFolder,
+          packetId: resolvedPacketId || `DOC-PKT-${projectId.replaceAll('-', '').slice(0, 16).toUpperCase()}`,
         };
         persisted.workspaces.push(existing);
       }
-    } finally {
+    } else {
+      if (!resolvedPacketId) {
+        throw new Error(
+          'This project does not have an approved Build Pack yet. Finish approving your Blueprint on mapmyapp.ai first.',
+        );
+      }
+      const downloaded = await cloudClient.downloadAntigravityBuildPack(downloadProjectId, resolvedPacketId);
+      const tmpZip = path.join(os.tmpdir(), `mma-pack-${crypto.randomUUID()}.zip`);
       try {
-        fs.rmSync(tmpZip, { force: true });
-      } catch {
-        // Ignore temp cleanup
+        fs.writeFileSync(tmpZip, downloaded.buffer);
+        const { finalFolder } = await safelyImportBuildPackZip(tmpZip, projectName);
+        if (existing) {
+          existing.isolatedFolderPath = finalFolder;
+          existing.packetId = resolvedPacketId;
+          existing.projectName = projectName;
+        } else {
+          const wsId = `ws-${crypto.randomUUID().slice(0, 8)}`;
+          existing = {
+            workspaceId: wsId,
+            cloudProjectId: projectId,
+            projectName,
+            linkedBlueprintTitle: projectName,
+            isolatedFolderPath: finalFolder,
+            packetId: resolvedPacketId,
+          };
+          persisted.workspaces.push(existing);
+        }
+      } finally {
+        try {
+          fs.rmSync(tmpZip, { force: true });
+        } catch {
+          // Ignore temp cleanup
+        }
       }
     }
   }
 
   persisted.activeWorkspaceId = existing.workspaceId;
   savePersistedState(persisted);
+  autopilotBridge.switchActiveWorkspace({
+    projectId,
+    projectName: existing.projectName || projectName,
+    workspacePath: existing.isolatedFolderPath,
+  });
 
-  let auditView = await cloudClient.getAuditBuildView(projectId);
-  if (!auditView || !auditView.session) {
-    auditView = await cloudClient.startAuditBuild(projectId);
+  let auditView = null;
+  if (ensureAuditSession) {
+    auditView = await cloudClient.getAuditBuildView(projectId);
+    if (!auditView || !auditView.session) {
+      auditView = await cloudClient.startAuditBuild(projectId);
+    }
+    cachedCloudAuditByProject.set(projectId, summarizeCloudAudit(auditView));
   }
-  cachedCloudAuditByProject.set(projectId, summarizeCloudAudit(auditView));
   return {
     workspace: existing,
     workspacePath: existing.isolatedFolderPath,
@@ -288,6 +527,31 @@ const autopilotBridge = new AutopilotBridgeController({
   setServiceCheck: (projectId, sid, check) => setProjectServiceCheck(projectId, sid, check),
   readClipboardText: readLocalClipboardText,
   startLocalPreview: (folderPath) => startWorkspacePreview(folderPath),
+  onCloudStatusSaved: (projectId, workspacePath, cloudStatus) => {
+    try {
+      if (!cloudStatus?.live_url) return;
+      const persisted = loadPersistedState();
+      const ws =
+        persisted.workspaces.find((w) => w.cloudProjectId === projectId) ||
+        persisted.workspaces.find(
+          (w) =>
+            workspacePath &&
+            w.isolatedFolderPath &&
+            path.resolve(w.isolatedFolderPath).toLowerCase() === path.resolve(workspacePath).toLowerCase(),
+        );
+      if (!ws) return;
+      persisted.cloudRunByWs[ws.workspaceId] = {
+        gcpProjectId: cloudStatus.gcp_project_id || null,
+        region: cloudStatus.gcp_region || 'us-east1',
+        serviceName: cloudStatus.service_name || null,
+        liveUrl: cloudStatus.live_url,
+        lastDeployedAt: cloudStatus.last_deployed_at || new Date().toISOString(),
+      };
+      savePersistedState(persisted);
+    } catch {
+      // Non-fatal persistence
+    }
+  },
   getRequireStorageApi: (projectId) => {
     const audit = projectId ? cachedCloudAuditByProject.get(projectId) : null;
     const svcs = audit?.launchRequirements?.services;
@@ -598,7 +862,7 @@ function scanBuildPackFolder(folderPath) {
   let packetId = null;
   if (fs.existsSync(contractPath)) {
     const contractText = fs.readFileSync(contractPath, 'utf8');
-    const m = /PGA-PKT-[A-Z0-9]+/.exec(contractText);
+    const m = /(?:PGA|DOC)-PKT-[A-Z0-9]+/.exec(contractText);
     if (m) packetId = m[0];
   }
 
@@ -615,6 +879,47 @@ function scanBuildPackFolder(folderPath) {
       const code = `SLICE-${String(order).padStart(3, '0')}`;
       const firstLine = fs.readFileSync(full, 'utf8').split(/\r?\n/, 1)[0] || '';
       const title = firstLine.replace(/^#\s*SLICE-\d+\s*[—-]\s*/i, '').replace(/^#\s*/, '').trim() || code;
+      const receiptFile = path.join(receiptsDir, `slice-${String(order).padStart(3, '0')}-receipt.md`);
+      const hasReceipt = fs.existsSync(receiptFile);
+      slices.push({
+        sliceCode: code,
+        sliceOrder: order,
+        title,
+        status: hasReceipt ? 'PASSED' : 'QUEUED',
+        hasReceipt,
+        receiptPath: hasReceipt ? receiptFile : null,
+        sliceFilePath: full,
+      });
+    }
+  }
+
+  // Fallback for Import PRD / Docs Build Pack layout (manifest.json + slices/SLICE-NNN.md)
+  const docManifestPath = path.join(abs, 'manifest.json');
+  if (!packetId && fs.existsSync(docManifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(docManifestPath, 'utf8'));
+      if (manifest?.schema_version === 'doc-to-blueprint-pack-v1' && typeof manifest.project_id === 'string') {
+        const cleanId = manifest.project_id.replaceAll('-', '').slice(0, 16).toUpperCase();
+        packetId = `DOC-PKT-${cleanId}`;
+      }
+    } catch {
+      // Ignore malformed manifest
+    }
+  }
+  const docSlicesDir = path.join(abs, 'slices');
+  if (slices.length === 0 && fs.existsSync(docSlicesDir)) {
+    const docFiles = fs
+      .readdirSync(docSlicesDir)
+      .filter((f) => /^SLICE-\d+\.md$/i.test(f))
+      .sort();
+    for (const file of docFiles) {
+      const full = path.join(docSlicesDir, file);
+      const numMatch = /SLICE-(\d+)\.md/i.exec(file);
+      const order = numMatch ? Number(numMatch[1]) : slices.length + 1;
+      if (order === 0) continue;
+      const code = `SLICE-${String(order).padStart(3, '0')}`;
+      const firstLine = fs.readFileSync(full, 'utf8').split(/\r?\n/, 1)[0] || '';
+      const title = firstLine.replace(/^#\s*SLICE-\d+\s*[—:-]\s*/i, '').replace(/^#\s*/, '').trim() || code;
       const receiptFile = path.join(receiptsDir, `slice-${String(order).padStart(3, '0')}-receipt.md`);
       const hasReceipt = fs.existsSync(receiptFile);
       slices.push({
@@ -968,7 +1273,9 @@ async function safelyImportBuildPackZip(zipPath, customName) {
     const inner = path.join(destFolder, topEntries[0].name);
     if (
       fs.existsSync(path.join(inner, '.agents')) ||
-      fs.existsSync(path.join(inner, 'docs', 'mapmyapp-packet'))
+      fs.existsSync(path.join(inner, 'docs', 'mapmyapp-packet')) ||
+      fs.existsSync(path.join(inner, 'manifest.json')) ||
+      fs.existsSync(path.join(inner, 'slices'))
     ) {
       finalFolder = inner;
     }
@@ -1068,7 +1375,7 @@ async function buildSnapshot(options = {}) {
 
   let cloudAudit = null;
   const activePersisted = persisted.workspaces.find((w) => w.workspaceId === persisted.activeWorkspaceId) || null;
-  if (cloudClient.isSignedIn()) {
+  if (cloudClient.isSignedIn() && !options.deferCloudRefresh) {
     if (options.refreshCloudProjects || cachedCloudProjects.length === 0) {
       try {
         cachedCloudProjects = await cloudClient.listProjects();
@@ -1087,6 +1394,8 @@ async function buildSnapshot(options = {}) {
       }
       cloudAudit = cachedCloudAuditByProject.get(activePersisted.cloudProjectId) ?? null;
     }
+  } else if (activePersisted?.cloudProjectId) {
+    cloudAudit = cachedCloudAuditByProject.get(activePersisted.cloudProjectId) ?? null;
   }
 
   const effectiveFinalSignOff = Boolean(
@@ -1159,6 +1468,7 @@ async function buildSnapshot(options = {}) {
       autopilotBridge.getState().activeProjectId || activePersisted?.cloudProjectId || 'default',
     ),
     launchRequirements: cloudAudit?.launchRequirements ?? null,
+    cloudMcp: inspectCloudMcpConfigStatus(),
     loginError: lastLoginError,
     gcloud,
     detectedDownloadsZips: lightPoll ? cachedDownloadsScan.items : scanDownloadsForBuildPacks(forceRefresh),
@@ -1787,6 +2097,19 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'connect_cloud_mcp',
+    title: 'Auto-Connect MapMyApp Cloud MCP (1 Click)',
+    description:
+      'App-only 1-click tool that mints a private 90-day MapMyApp Cloud MCP token, verifies it live, and safely writes mapmyapp-cloud into ~/.gemini/config/mcp_config.json without touching other MCP servers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        forceNew: { type: 'boolean' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'run_launch_doctor',
     title: 'Run Launch Doctor & 5-Point Cloud Run Pre-Flight',
     description:
@@ -1849,6 +2172,12 @@ function activateCloudSession(account) {
   cachedCloudAuditByProject.clear();
   restorePersistedWorkspaceToBridge();
   autopilotBridge.start();
+  if (!autoWiredCloudMcpOnce && !inspectCloudMcpConfigStatus().configured) {
+    autoWiredCloudMcpOnce = true;
+    void connectCloudMcpOneClick({ forceNew: false }).catch(() => {
+      // Non-fatal background auto-wire; founder can also click Connect Cloud MCP anytime
+    });
+  }
 }
 
 async function restoreSavedCloudSessionOnStartup(attempt = 1) {
@@ -1886,8 +2215,10 @@ async function restoreSavedCloudSessionOnStartup(attempt = 1) {
 async function handleToolCall(toolName, args) {
   if (toolName === 'open_control_plane' || toolName === 'get_studio_state') {
     const refresh = Boolean(args.refreshWorkspace);
+    const isLight = toolName === 'get_studio_state' && !refresh;
     const snapshot = await buildSnapshot({
-      lightPoll: toolName === 'get_studio_state' && !refresh,
+      lightPoll: isLight,
+      deferCloudRefresh: isLight,
       refreshWorkspace: refresh,
       refreshCloudProjects: refresh,
       refreshCloudAudit: refresh,
@@ -1926,12 +2257,38 @@ async function handleToolCall(toolName, args) {
   if (toolName === 'await_mapmyapp_login') {
     const account = await cloudClient.waitForPendingLogin(120_000);
     activateCloudSession(account);
-    const snapshot = await buildSnapshot({ refreshCloudProjects: true, refreshCloudAudit: true });
+    // Return Connected immediately (<1s) and warm project list + gcloud status in the background
+    void (async () => {
+      try {
+        cachedCloudProjects = await cloudClient.listProjects();
+      } catch {
+        // Non-fatal background warmup
+      }
+      try {
+        await checkGcloudStatus(false);
+      } catch {
+        // Non-fatal background warmup
+      }
+    })();
+    const snapshot = await buildSnapshot({ lightPoll: true, deferCloudRefresh: true });
     return {
       content: [{ type: 'text', text: `Signed in to MapMyApp as ${ramSession.founderName}.` }],
       structuredContent: {
         snapshot,
         message: `Connected as ${ramSession.founderName}! Open MapMyApp.ai and click Send to Antigravity to start building.`,
+      },
+    };
+  }
+
+  if (toolName === 'connect_cloud_mcp') {
+    const result = await connectCloudMcpOneClick({ forceNew: Boolean(args.forceNew) });
+    const snapshot = await buildSnapshot({ lightPoll: true, deferCloudRefresh: true });
+    return {
+      content: [{ type: 'text', text: result.message }],
+      structuredContent: {
+        snapshot,
+        cloudMcp: result,
+        message: result.message,
       },
     };
   }
@@ -3430,7 +3787,7 @@ function cleanupOnShutdown() {
   autopilotBridge.stop();
   stopRunningPreview();
   try {
-    db.close();
+    // Clean exit (no unused SQLite handle to close)
   } catch {
     // Ignore shutdown errors
   }
